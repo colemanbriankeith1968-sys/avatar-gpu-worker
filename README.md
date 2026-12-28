@@ -34,7 +34,7 @@ Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk`. MuseTalk cod
 }
 ```
 
-Batch returns `mp4_b64` plus telemetry: `load_ms`, `infer_ms`, `audio_sec`, `rtf`, `gpu_name`.
+Batch returns `mp4_b64` plus telemetry: `load_ms`, `infer_ms`, `audio_sec`, `rtf`, `gpu_name`, `runtime`, `cfg`.
 `image_url` / `audio_url` are accepted instead of base64. A previously seen `face_id` can omit the image.
 
 ```json
@@ -54,6 +54,13 @@ Live yields JPEG frames. RunPod streams generator yields from `/stream`. Face se
 1. `/runpod-volume/models/ditto` if a network volume is attached.
 2. `/models/ditto` if already downloaded on this worker.
 3. Hugging Face `digital-avatar/ditto-talkinghead` when `ALLOW_MODEL_DOWNLOAD=1` (default). Download during handler start is billed.
+
+Default Ditto runtime is TensorRT Ampere+ with `v0.4_hubert_cfg_trt_online.pkl`. Override without rebuilding:
+
+- `DITTO_RUNTIME=auto` (default), `tensorrt`, or `pytorch`
+- `DITTO_CFG=online` (default) or `offline`
+
+The worker imports `stream_pipeline_online` when the selected cfg name contains `online`, otherwise `stream_pipeline_offline`.
 
 ## Build path
 
