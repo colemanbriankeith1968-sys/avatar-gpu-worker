@@ -47,6 +47,13 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 import models as model_store
+from ditto_likeness import (
+    apply_putback_mask,
+    likeness_mode,
+    likeness_setup_kwargs,
+    snapshot_default_mask,
+)
+from models import JobInput
 
 WORKER_BOOT = time.perf_counter()
 BACKEND = os.environ.get("MODEL_BACKEND", "ditto").strip().lower()
@@ -63,6 +70,7 @@ _STATE = {
     "ckpt": None,
     "cfg": None,
     "data_root": None,
+    "putback_mask_default": None,
 }
 _FACE_CACHE: dict[str, dict] = {}
 _SOURCE_INFO_CACHE: OrderedDict[tuple, dict] = OrderedDict()
@@ -442,6 +450,7 @@ def _setup_kwargs(inp: dict | None = None) -> dict:
     """Build Ditto setup() kwargs from env defaults and optional per-request overrides."""
     inp = inp or {}
     kwargs: dict = {"sampling_timesteps": _sampling_timesteps(inp)}
+    kwargs.update(likeness_setup_kwargs(inp))
     for key in _SETUP_OPTIONAL_KEYS:
         if key not in inp or inp[key] is None:
             continue
@@ -480,7 +489,12 @@ def _freeze(value):
 
 
 def _copy_source_info(obj):
-    """Copy outer dict/list containers while reusing numpy arrays and other leaves."""
+    """Copy outer dict/list containers while reusing numpy arrays and other leaves.
+
+    Video source_info stores per-frame lists (`img_rgb_lst`, `M_c2o_lst`,
+    `x_s_info_lst`, ...). Copying those lists keeps a cached registration intact
+    when setup() replaces `x_s_info_lst` after temporal smoothing.
+    """
     if isinstance(obj, dict):
         return {k: _copy_source_info(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -508,7 +522,7 @@ def _bound_source_info_cache() -> None:
 
 
 def _wrap_avatar_registrar(sdk) -> None:
-    """Cache AvatarRegistrar source_info by image SHA-256 + kwargs on warm workers."""
+    """Cache AvatarRegistrar source_info by source-bytes SHA-256 + kwargs on warm workers."""
     registrar = getattr(sdk, "avatar_registrar", None)
     if registrar is None or not callable(registrar):
         return
@@ -577,6 +591,11 @@ def _load_ditto() -> None:
             _wrap_sdk_pipeline(sdk)
         except Exception as exc:
             print(f"pipeline timing wrap skipped: {exc}", flush=True)
+        try:
+            _STATE["putback_mask_default"] = snapshot_default_mask(sdk)
+        except Exception as exc:
+            print(f"default putback mask snapshot skipped: {exc}", flush=True)
+            _STATE["putback_mask_default"] = None
         _STATE["sdk"] = sdk
         _STATE["ckpt"] = str(ckpt)
         _STATE["cfg"] = str(cfg)
@@ -659,12 +678,42 @@ def _decode_media(inp: dict, b64_key: str, url_key: str, suffix: str, dest_dir: 
     return None
 
 
+def _decode_base64_payload(raw: str) -> bytes:
+    if isinstance(raw, str) and "," in raw and raw.strip().startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    return base64.b64decode(raw)
+
+
+def _persist_source(face_id: str, src: Path, suffix: str, kind: str) -> Path:
+    store = Path(tempfile.gettempdir()) / "face_cache"
+    store.mkdir(parents=True, exist_ok=True)
+    kept = store / f"{face_id}{suffix}"
+    kept.write_bytes(src.read_bytes())
+    _FACE_CACHE[face_id] = {"path": str(kept), "kind": kind, "setup_ms": None}
+    return kept
+
+
 def _face_path(inp: dict, work: Path) -> Path:
     face_id = inp.get("face_id") or "default"
     cached = _FACE_CACHE.get(face_id)
-    if cached and Path(cached["path"]).is_file() and not inp.get("image_b64") and not inp.get("image_url"):
+    incoming_image = inp.get("image_b64") or inp.get("source_image_base64") or inp.get("image_url")
+    incoming_video = inp.get("source_video_base64")
+    if (
+        cached
+        and Path(cached["path"]).is_file()
+        and not incoming_image
+        and not incoming_video
+    ):
         return Path(cached["path"])
     img = _decode_media(inp, "image_b64", "image_url", ".png", work)
+    if img is None and inp.get("source_image_base64"):
+        img = _decode_media(
+            {"image_b64": inp.get("source_image_base64")},
+            "image_b64",
+            "image_url",
+            ".png",
+            work,
+        )
     if img is None:
         # Optional bundled reference, e.g. a face baked or mounted for benchmarks.
         bundled = Path(os.environ.get("FACE_DIR", "/runpod-volume/faces")) / f"{face_id}.png"
@@ -673,14 +722,35 @@ def _face_path(inp: dict, work: Path) -> Path:
         elif cached and Path(cached["path"]).is_file():
             return Path(cached["path"])
         else:
-            raise ValueError("Provide image_b64 or image_url, or a cached/bundled face_id")
-    # Persist face for later requests with the same face_id on this worker.
-    store = Path(tempfile.gettempdir()) / "face_cache"
-    store.mkdir(parents=True, exist_ok=True)
-    kept = store / f"{face_id}.png"
-    kept.write_bytes(img.read_bytes())
-    _FACE_CACHE[face_id] = {"path": str(kept), "setup_ms": None}
-    return kept
+            raise ValueError(
+                "Provide source_image_base64, image_b64, image_url, source_video_base64, "
+                "or a cached/bundled face_id"
+            )
+    return _persist_source(face_id, img, ".png", "image")
+
+
+def _source_path(inp: dict, work: Path) -> Path:
+    """Resolve a Ditto/MuseTalk source image or a Ditto source video."""
+    face_id = inp.get("face_id") or "default"
+    video_b64 = inp.get("source_video_base64")
+    if video_b64:
+        path = work / "source.mp4"
+        path.write_bytes(_decode_base64_payload(video_b64))
+        return _persist_source(face_id, path, ".mp4", "video")
+    cached = _FACE_CACHE.get(face_id)
+    incoming_image = inp.get("image_b64") or inp.get("source_image_base64") or inp.get("image_url")
+    if (
+        cached
+        and cached.get("kind") == "video"
+        and Path(cached["path"]).is_file()
+        and not incoming_image
+    ):
+        return Path(cached["path"])
+    return _face_path(inp, work)
+
+
+def _source_is_video(path: Path) -> bool:
+    return path.suffix.lower() in {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 
 
 def _audio_seconds(path: Path) -> float:
@@ -743,6 +813,10 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     if repo not in sys.path:
         sys.path.insert(0, repo)
 
+    mode = likeness_mode(inp)
+    default_mask = apply_putback_mask(sdk, inp, _STATE.get("putback_mask_default"))
+    if default_mask is not None:
+        _STATE["putback_mask_default"] = default_mask
     setup_kwargs = _setup_kwargs(inp)
     chunksize = _chunksize(inp)
     trim_to_audio = bool(inp.get("trim_to_audio", True))
@@ -812,6 +886,8 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         "encoder": effective_encoder,
         "pipeline_ms": _pipeline_ms_snapshot(),
         "frames_generated": frames_generated,
+        "ditto_likeness_mode": mode,
+        "source_kind": "video" if _source_is_video(face) else "image",
     }
 
 
@@ -862,13 +938,15 @@ def handle_batch(inp: dict) -> dict:
     load_backend(backend)
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        face = _face_path(inp, work)
+        face = _source_path(inp, work)
         audio = _decode_media(inp, "audio_b64", "audio_url", ".wav", work)
         if audio is None:
             raise ValueError("batch mode requires audio_b64 or audio_url")
         out = work / "result.mp4"
         t0 = time.perf_counter()
         if backend == "musetalk":
+            if _source_is_video(face):
+                raise ValueError("MuseTalk batch requires a source image; source_video_base64 is Ditto-only")
             stages = run_musetalk_batch(face, audio, out, inp)
         else:
             stages = run_ditto_batch(face, audio, out, inp)
@@ -897,6 +975,8 @@ def handle_batch(inp: dict) -> dict:
             payload["video_base64"] = encoded
         if jpeg_only:
             payload["frames_generated"] = int((stages or {}).get("frames_generated") or 0)
+        if backend == "ditto":
+            payload["ditto_likeness_mode"] = (stages or {}).get("ditto_likeness_mode") or likeness_mode(inp)
         return payload
 
 
@@ -942,7 +1022,7 @@ def handle_live(inp: dict):
     face_id = inp.get("face_id") or "default"
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        face = _face_path(inp, work)
+        face = _source_path(inp, work)
         chunks = inp.get("audio_chunks") or []
         if not chunks and (inp.get("audio_b64") or inp.get("audio_url")):
             audio = _decode_media(inp, "audio_b64", "audio_url", ".wav", work)
@@ -953,6 +1033,9 @@ def handle_live(inp: dict):
 
         sdk = _STATE["sdk"]
         out = work / "live.mp4"
+        default_mask = apply_putback_mask(sdk, inp, _STATE.get("putback_mask_default"))
+        if default_mask is not None:
+            _STATE["putback_mask_default"] = default_mask
         setup_kwargs = _setup_kwargs(inp)
         _JOB_FACE_CACHE_HIT = False
         _reset_pipeline_ms()
@@ -1001,6 +1084,7 @@ def handle_live(inp: dict):
                         "setup_ms": setup_ms,
                         "cached_face": face_id in _FACE_CACHE,
                         "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
+                        "ditto_likeness_mode": likeness_mode(inp),
                     }
         try:
             sdk.close()
@@ -1014,7 +1098,11 @@ def handle_live(inp: dict):
             "first_frame_ms": first_frame_ms,
             "setup_ms": setup_ms,
             "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
-            "telemetry": telemetry(int((time.perf_counter() - t_live) * 1000), 0.0),
+            "ditto_likeness_mode": likeness_mode(inp),
+            "telemetry": {
+                **telemetry(int((time.perf_counter() - t_live) * 1000), 0.0),
+                "ditto_likeness_mode": likeness_mode(inp),
+            },
         }
 
 
@@ -1027,6 +1115,9 @@ def handler(job):
     inp = job.get("input") or {}
     mode = (inp.get("mode") or "batch").lower()
     try:
+        parsed = JobInput.from_mapping(inp, require_source=(mode != "health"))
+        inp = parsed.apply_to(inp)
+        mode = parsed.mode
         if mode == "health":
             backend = _resolve_backend(inp)
             try:

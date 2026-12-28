@@ -12,7 +12,8 @@ Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk` or per-reques
 | --- | --- |
 | `Dockerfile` | CUDA 12.1, Python 3.10, PyTorch, Ditto, optional MuseTalk |
 | `src/handler.py` | Serverless entrypoint: `batch`, `live`, `health` |
-| `src/models.py` | Weights from `/runpod-volume/models`, else download on cold start |
+| `src/models.py` | Weights from `/runpod-volume/models`, else download on cold start; `JobInput` validation |
+| `src/ditto_likeness.py` | Lower-face PutBack mask and Ditto likeness setup kwargs |
 | `src/musetalk_engine.py` | Warm in-process MuseTalk 1.5 FP16 engine |
 | `bench/run_benchmark.py` | Cold/warm latency, scale-to-zero, cost/min. Read-only unless `--endpoint-id` |
 | `client/canvas_idle_loop.html` | Single-canvas no-flash idle loop harness |
@@ -43,6 +44,14 @@ Ditto batch telemetry also includes stage timings (`setup_ms`, `audio_load_ms`, 
 `image_url` / `audio_url` are accepted instead of base64. A previously seen `face_id` can omit the image.
 
 Optional Ditto request fields (no rebuild): `sampling_timesteps` (clamped to 5–50), `chunksize` (3 ints), `overlap_v2`, `max_size`, `crop_scale`, `emo`, `fade_in`, `fade_out`, and `trim_to_audio` (default `true`, muxes with ffmpeg `-shortest`).
+
+Ditto can also take a looping source video and likeness-preserving paste modes:
+
+- `source_video_base64`: base64 MP4 such as a 25 fps `idle_smooth.mp4`. `source_image_base64` / `image_b64` stay valid; at least one source is required.
+- `ditto_likeness_mode`: `default` (original PutBack mask), `lower_face` (keep source eyes/forehead, generate mouth/jaw), or `full_tuned` (full face with reduced pose).
+- Fine-tuning: `ditto_mask_y_start` (0.51), `ditto_mask_y_end` (0.59), `ditto_pose_scale` (0.20), `ditto_exp_scale` (0.90).
+
+`lower_face` sets `use_d_keys=("exp",)` so pitch/yaw/roll/t stay on the source video. The selected mode is echoed in the response and telemetry.
 
 ```json
 {
