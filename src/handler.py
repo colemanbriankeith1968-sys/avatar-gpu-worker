@@ -10,6 +10,7 @@ Backends: MODEL_BACKEND=ditto (default) or musetalk.
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import tempfile
 import time
 import traceback
 import urllib.request
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +62,11 @@ _STATE = {
     "data_root": None,
 }
 _FACE_CACHE: dict[str, dict] = {}
+_SOURCE_INFO_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_SOURCE_INFO_CACHE_MAX = 16
+_JOB_FACE_CACHE_HIT = False
+_DEFAULT_CHUNKSIZE = (3, 5, 2)
+_SETUP_OPTIONAL_KEYS = ("overlap_v2", "max_size", "crop_scale", "emo", "fade_in", "fade_out")
 
 
 def gpu_name() -> str:
@@ -75,6 +82,148 @@ def gpu_name() -> str:
     except Exception:
         _STATE["gpu_name"] = "unknown"
     return _STATE["gpu_name"]
+
+
+def _clamp_int(value, lo: int, hi: int, default: int) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
+def _sampling_timesteps(inp: dict | None = None) -> int:
+    inp = inp or {}
+    if inp.get("sampling_timesteps") is not None:
+        return _clamp_int(inp.get("sampling_timesteps"), 5, 50, 15)
+    return _clamp_int(os.environ.get("DITTO_SAMPLING_TIMESTEPS", "15"), 5, 50, 15)
+
+
+def _parse_chunksize(raw, default: tuple[int, int, int] = _DEFAULT_CHUNKSIZE) -> tuple[int, int, int]:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, str):
+        raw = [p for p in raw.replace("x", ",").replace(" ", ",").split(",") if p]
+    try:
+        vals = tuple(int(v) for v in raw)
+    except (TypeError, ValueError):
+        return default
+    if len(vals) != 3 or min(vals) <= 0:
+        return default
+    return vals  # type: ignore[return-value]
+
+
+def _chunksize(inp: dict | None = None) -> tuple[int, int, int]:
+    inp = inp or {}
+    if inp.get("chunksize") is not None:
+        return _parse_chunksize(inp.get("chunksize"))
+    env = os.environ.get("DITTO_CHUNKSIZE")
+    if env:
+        return _parse_chunksize(env)
+    return _DEFAULT_CHUNKSIZE
+
+
+def _setup_kwargs(inp: dict | None = None) -> dict:
+    """Build Ditto setup() kwargs from env defaults and optional per-request overrides."""
+    inp = inp or {}
+    kwargs: dict = {"sampling_timesteps": _sampling_timesteps(inp)}
+    for key in _SETUP_OPTIONAL_KEYS:
+        if key not in inp or inp[key] is None:
+            continue
+        value = inp[key]
+        try:
+            if key in ("overlap_v2", "max_size", "fade_in", "fade_out"):
+                value = int(value)
+            elif key == "crop_scale":
+                value = float(value)
+        except (TypeError, ValueError):
+            continue
+        kwargs[key] = value
+    return kwargs
+
+
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _freeze(value):
+    if isinstance(value, np.ndarray):
+        return ("ndarray", tuple(value.shape), str(value.dtype), hashlib.sha256(value.tobytes()).hexdigest())
+    if isinstance(value, dict):
+        return tuple(sorted((str(k), _freeze(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return repr(value)
+
+
+def _copy_source_info(obj):
+    """Copy outer dict/list containers while reusing numpy arrays and other leaves."""
+    if isinstance(obj, dict):
+        return {k: _copy_source_info(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_copy_source_info(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_copy_source_info(v) for v in obj)
+    return obj
+
+
+def _registrar_cache_key(args: tuple, kwargs: dict) -> tuple | None:
+    source_path = args[0] if args else kwargs.get("source_path")
+    if not source_path:
+        return None
+    path = str(source_path)
+    if not Path(path).is_file():
+        return None
+    extra_args = tuple(_freeze(a) for a in args[1:])
+    frozen_kwargs = tuple(sorted((str(k), _freeze(v)) for k, v in kwargs.items()))
+    return (_sha256_file(path), extra_args, frozen_kwargs)
+
+
+def _bound_source_info_cache() -> None:
+    while len(_SOURCE_INFO_CACHE) > _SOURCE_INFO_CACHE_MAX:
+        _SOURCE_INFO_CACHE.popitem(last=False)
+
+
+def _wrap_avatar_registrar(sdk) -> None:
+    """Cache AvatarRegistrar source_info by image SHA-256 + kwargs on warm workers."""
+    registrar = getattr(sdk, "avatar_registrar", None)
+    if registrar is None or not callable(registrar):
+        return
+    if getattr(registrar, "_source_info_cached", False):
+        return
+
+    original = registrar
+
+    def cached_registrar(*args, **kwargs):
+        global _JOB_FACE_CACHE_HIT
+        try:
+            key = _registrar_cache_key(args, kwargs)
+        except Exception:
+            key = None
+        if key is not None:
+            cached = _SOURCE_INFO_CACHE.get(key)
+            if cached is not None:
+                _SOURCE_INFO_CACHE.move_to_end(key)
+                _JOB_FACE_CACHE_HIT = True
+                return _copy_source_info(cached)
+        _JOB_FACE_CACHE_HIT = False
+        result = original(*args, **kwargs)
+        if key is not None and isinstance(result, dict):
+            _SOURCE_INFO_CACHE[key] = _copy_source_info(result)
+            _SOURCE_INFO_CACHE.move_to_end(key)
+            _bound_source_info_cache()
+        return result
+
+    cached_registrar._source_info_cached = True  # type: ignore[attr-defined]
+    sdk.avatar_registrar = cached_registrar
 
 
 def load_backend() -> None:
@@ -99,6 +248,10 @@ def load_backend() -> None:
                 from stream_pipeline_offline import StreamSDK
 
             sdk = StreamSDK(str(cfg), str(data_root))
+            try:
+                _wrap_avatar_registrar(sdk)
+            except Exception as exc:
+                print(f"avatar_registrar cache wrap skipped: {exc}", flush=True)
             _STATE["sdk"] = sdk
             _STATE["ckpt"] = str(ckpt)
             _STATE["cfg"] = str(cfg)
@@ -172,33 +325,68 @@ def _audio_seconds(path: Path) -> float:
             return 0.0
 
 
-def _mux(video: Path, audio: Path, out: Path) -> None:
+def _load_audio_16k(path) -> tuple[np.ndarray, int]:
+    """Load mono float32 audio at 16 kHz. Prefer soundfile for already-16 kHz WAV."""
+    path = str(path)
+    try:
+        import soundfile as sf
+
+        wav, sr = sf.read(path, dtype="float32", always_2d=False)
+        wav = np.asarray(wav, dtype=np.float32)
+        if wav.ndim == 2:
+            wav = wav.mean(axis=1).astype(np.float32)
+        if int(sr) == 16000:
+            return wav, 16000
+    except Exception:
+        pass
+    import librosa
+
+    wav, sr = librosa.core.load(path, sr=16000)
+    return np.asarray(wav, dtype=np.float32), int(sr)
+
+
+def _mux(video: Path, audio: Path, out: Path, trim_to_audio: bool = True) -> None:
     cmd = [
         "ffmpeg", "-loglevel", "error", "-y",
         "-i", str(video), "-i", str(audio),
         "-map", "0:v", "-map", "1:a",
-        "-c:v", "copy", "-c:a", "aac", str(out),
+        "-c:v", "copy", "-c:a", "aac",
     ]
+    if trim_to_audio:
+        cmd.append("-shortest")
+    cmd.append(str(out))
     subprocess.run(cmd, check=True)
 
 
-def run_ditto_batch(face: Path, audio: Path, out: Path) -> None:
+def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None) -> dict:
     import math
-    import librosa
+
+    global _JOB_FACE_CACHE_HIT
+    inp = inp or {}
+    _JOB_FACE_CACHE_HIT = False
 
     sdk = _STATE["sdk"]
     repo = os.environ.get("DITTO_REPO", "/opt/ditto-talkinghead")
     if repo not in sys.path:
         sys.path.insert(0, repo)
-    sdk.setup(str(face), str(out))
-    wav, _sr = librosa.core.load(str(audio), sr=16000)
+
+    setup_kwargs = _setup_kwargs(inp)
+    chunksize = _chunksize(inp)
+    trim_to_audio = bool(inp.get("trim_to_audio", True))
+
+    t_setup = time.perf_counter()
+    sdk.setup(str(face), str(out), **setup_kwargs)
+    setup_ms = int((time.perf_counter() - t_setup) * 1000)
+
+    t_audio = time.perf_counter()
+    wav, _sr = _load_audio_16k(audio)
+    audio_load_ms = int((time.perf_counter() - t_audio) * 1000)
+
+    t_run = time.perf_counter()
     num_f = math.ceil(len(wav) / 16000 * 25)
     print(f"ditto batch expected frames: {num_f}", flush=True)
     sdk.setup_Nd(N_d=num_f)
     if getattr(sdk, "online_mode", False):
-        import numpy as np
-
-        chunksize = (3, 5, 2)
         wav = np.concatenate([np.zeros((chunksize[0] * 640,), dtype=np.float32), wav], 0)
         split_len = int(sum(chunksize) * 0.04 * 16000) + 80
         for i in range(0, len(wav), chunksize[1] * 640):
@@ -209,12 +397,31 @@ def run_ditto_batch(face: Path, audio: Path, out: Path) -> None:
     else:
         feat = sdk.wav2feat.wav2feat(wav)
         sdk.audio2motion_queue.put(feat)
+    run_ms = int((time.perf_counter() - t_run) * 1000)
+
+    t_close = time.perf_counter()
     sdk.close()
+    close_ms = int((time.perf_counter() - t_close) * 1000)
+
+    mux_ms = 0
     tmp = Path(getattr(sdk, "tmp_output_path", ""))
     if tmp.is_file():
-        _mux(tmp, audio, out)
+        t_mux = time.perf_counter()
+        _mux(tmp, audio, out, trim_to_audio=trim_to_audio)
+        mux_ms = int((time.perf_counter() - t_mux) * 1000)
     if not out.is_file() or out.stat().st_size <= 0:
         raise RuntimeError("Ditto finished without writing a video")
+
+    return {
+        "setup_ms": setup_ms,
+        "audio_load_ms": audio_load_ms,
+        "run_ms": run_ms,
+        "close_ms": close_ms,
+        "mux_ms": mux_ms,
+        "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
+        "sampling_timesteps": setup_kwargs["sampling_timesteps"],
+        "chunksize": list(chunksize),
+    }
 
 
 def run_musetalk_batch(face: Path, audio: Path, out: Path) -> None:
@@ -264,17 +471,21 @@ def handle_batch(inp: dict) -> dict:
             raise ValueError("batch mode requires audio_b64 or audio_url")
         out = work / "result.mp4"
         t0 = time.perf_counter()
+        stages = None
         if BACKEND == "musetalk":
             run_musetalk_batch(face, audio, out)
         else:
-            run_ditto_batch(face, audio, out)
+            stages = run_ditto_batch(face, audio, out, inp)
         infer_ms = int((time.perf_counter() - t0) * 1000)
         audio_sec = _audio_seconds(audio)
+        tel = telemetry(infer_ms, audio_sec)
+        if stages:
+            tel.update(stages)
         payload = {
             "mode": "batch",
             "face_id": inp.get("face_id") or "default",
             "mp4_b64": base64.b64encode(out.read_bytes()).decode("ascii"),
-            "telemetry": telemetry(infer_ms, audio_sec),
+            "telemetry": tel,
         }
         return payload
 
@@ -309,6 +520,7 @@ def _install_tap(sdk) -> _FrameTap:
 
 def handle_live(inp: dict):
     """Yield frame batches. RunPod streams generator yields to /stream."""
+    global _JOB_FACE_CACHE_HIT
     load_backend()
     if BACKEND == "musetalk":
         yield {"error": "live streaming is implemented for Ditto; set MODEL_BACKEND=ditto"}
@@ -325,19 +537,18 @@ def handle_live(inp: dict):
             yield {"error": "live mode requires audio_chunks or audio_b64/audio_url"}
             return
 
-        import librosa
-        import numpy as np
-
         sdk = _STATE["sdk"]
         out = work / "live.mp4"
+        setup_kwargs = _setup_kwargs(inp)
+        _JOB_FACE_CACHE_HIT = False
         t_setup = time.perf_counter()
-        sdk.setup(str(face), str(out))
+        sdk.setup(str(face), str(out), **setup_kwargs)
         setup_ms = int((time.perf_counter() - t_setup) * 1000)
         _FACE_CACHE.setdefault(face_id, {"path": str(face)})
         _FACE_CACHE[face_id]["setup_ms"] = setup_ms
         tap = _install_tap(sdk)
 
-        chunksize = tuple(inp.get("chunksize") or (3, 5, 2))
+        chunksize = _chunksize(inp)
         seq = 0
         first_frame_ms = None
         t_live = time.perf_counter()
@@ -346,7 +557,7 @@ def handle_live(inp: dict):
             raw = base64.b64decode(chunk_b64.split(",", 1)[-1])
             cpath = work / f"chunk_{idx}.wav"
             cpath.write_bytes(raw)
-            wav, _ = librosa.core.load(str(cpath), sr=16000)
+            wav, _ = _load_audio_16k(cpath)
             if idx == 0:
                 wav = np.concatenate([np.zeros((chunksize[0] * 640,), dtype=np.float32), wav], 0)
             split_len = int(sum(chunksize) * 0.04 * 16000) + 80
@@ -374,6 +585,7 @@ def handle_live(inp: dict):
                         "first_frame_ms": first_frame_ms,
                         "setup_ms": setup_ms,
                         "cached_face": face_id in _FACE_CACHE,
+                        "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
                     }
         try:
             sdk.close()
@@ -386,6 +598,7 @@ def handle_live(inp: dict):
             "frames": emitted,
             "first_frame_ms": first_frame_ms,
             "setup_ms": setup_ms,
+            "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
             "telemetry": telemetry(int((time.perf_counter() - t_live) * 1000), 0.0),
         }
 
