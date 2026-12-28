@@ -6,6 +6,8 @@ One container, two modes:
   mode=health readiness probe (no inference)
 
 Backends: MODEL_BACKEND=ditto (default) or musetalk.
+Per-request `backend` (`ditto` or `musetalk`) overrides MODEL_BACKEND for
+health and batch so one worker can serve both models.
 """
 from __future__ import annotations
 
@@ -75,6 +77,16 @@ _PIPELINE_MS: dict[str, dict[str, float | int]] = {
     stage: {"total_ms": 0.0, "calls": 0} for stage in _PIPELINE_STAGES
 }
 _NVENC_OK: bool | None = None
+_VALID_BACKENDS = ("ditto", "musetalk")
+_MUSETALK = {
+    "ready": False,
+    "load_ms": None,
+    "weights_source": None,
+    "ckpt": None,
+    "engine": None,
+    "error": None,
+}
+_MUSETALK_LOCK = threading.Lock()
 
 
 def gpu_name() -> str:
@@ -529,42 +541,48 @@ def _wrap_avatar_registrar(sdk) -> None:
     sdk.avatar_registrar = cached_registrar
 
 
-def load_backend() -> None:
-    if _STATE["ready"]:
+def _resolve_backend(inp: dict | None = None) -> str:
+    """Per-request backend, defaulting to MODEL_BACKEND."""
+    inp = inp or {}
+    raw = inp.get("backend")
+    if raw is None or raw == "":
+        raw = BACKEND
+    backend = str(raw).strip().lower()
+    if backend not in _VALID_BACKENDS:
+        raise ValueError(f"backend must be 'ditto' or 'musetalk'; got {raw!r}")
+    return backend
+
+
+def _load_ditto() -> None:
+    if _STATE["ready"] and _STATE.get("sdk") is not None:
         return
     t0 = time.perf_counter()
     try:
-        if BACKEND == "musetalk":
-            ckpt, source, _ = model_store.ensure_musetalk()
-            _STATE["ckpt"] = str(ckpt)
-            _STATE["weights_source"] = source
-            _STATE["runtime"] = "musetalk"
+        ckpt, source, _ = model_store.ensure_ditto()
+        data_root, cfg, runtime = model_store.ditto_runtime_paths(ckpt)
+        repo = os.environ.get("DITTO_REPO", "/opt/ditto-talkinghead")
+        if repo not in sys.path:
+            sys.path.insert(0, repo)
+        if "online" in cfg.name:
+            from stream_pipeline_online import StreamSDK
         else:
-            ckpt, source, _ = model_store.ensure_ditto()
-            data_root, cfg, runtime = model_store.ditto_runtime_paths(ckpt)
-            repo = os.environ.get("DITTO_REPO", "/opt/ditto-talkinghead")
-            if repo not in sys.path:
-                sys.path.insert(0, repo)
-            if "online" in cfg.name:
-                from stream_pipeline_online import StreamSDK
-            else:
-                from stream_pipeline_offline import StreamSDK
+            from stream_pipeline_offline import StreamSDK
 
-            sdk = StreamSDK(str(cfg), str(data_root))
-            try:
-                _wrap_avatar_registrar(sdk)
-            except Exception as exc:
-                print(f"avatar_registrar cache wrap skipped: {exc}", flush=True)
-            try:
-                _wrap_sdk_pipeline(sdk)
-            except Exception as exc:
-                print(f"pipeline timing wrap skipped: {exc}", flush=True)
-            _STATE["sdk"] = sdk
-            _STATE["ckpt"] = str(ckpt)
-            _STATE["cfg"] = str(cfg)
-            _STATE["data_root"] = str(data_root)
-            _STATE["weights_source"] = source
-            _STATE["runtime"] = runtime
+        sdk = StreamSDK(str(cfg), str(data_root))
+        try:
+            _wrap_avatar_registrar(sdk)
+        except Exception as exc:
+            print(f"avatar_registrar cache wrap skipped: {exc}", flush=True)
+        try:
+            _wrap_sdk_pipeline(sdk)
+        except Exception as exc:
+            print(f"pipeline timing wrap skipped: {exc}", flush=True)
+        _STATE["sdk"] = sdk
+        _STATE["ckpt"] = str(ckpt)
+        _STATE["cfg"] = str(cfg)
+        _STATE["data_root"] = str(data_root)
+        _STATE["weights_source"] = source
+        _STATE["runtime"] = runtime
         _STATE["load_ms"] = int((time.perf_counter() - t0) * 1000)
         _STATE["ready"] = True
         _STATE["error"] = None
@@ -574,6 +592,54 @@ def load_backend() -> None:
         _STATE["load_ms"] = int((time.perf_counter() - t0) * 1000)
         print(tb, flush=True)
         raise
+
+
+def _load_musetalk() -> None:
+    if _MUSETALK["ready"] and _MUSETALK.get("engine") is not None:
+        return
+    with _MUSETALK_LOCK:
+        if _MUSETALK["ready"] and _MUSETALK.get("engine") is not None:
+            return
+        t0 = time.perf_counter()
+        try:
+            ckpt, source, _ = model_store.ensure_musetalk()
+            repo = os.environ.get("MUSETALK_REPO", "/opt/MuseTalk")
+            if repo not in sys.path:
+                sys.path.insert(0, repo)
+            from musetalk_engine import MuseTalkEngine
+
+            engine = MuseTalkEngine(ckpt)
+            _MUSETALK["engine"] = engine
+            _MUSETALK["ckpt"] = str(ckpt)
+            _MUSETALK["weights_source"] = source
+            _MUSETALK["load_ms"] = int((time.perf_counter() - t0) * 1000)
+            _MUSETALK["ready"] = True
+            _MUSETALK["error"] = None
+            if BACKEND == "musetalk":
+                _STATE["ckpt"] = str(ckpt)
+                _STATE["weights_source"] = source
+                _STATE["runtime"] = "musetalk"
+                _STATE["load_ms"] = _MUSETALK["load_ms"]
+                _STATE["ready"] = True
+                _STATE["error"] = None
+                _STATE["backend"] = "musetalk"
+        except Exception as exc:
+            tb = traceback.format_exc()
+            _MUSETALK["error"] = f"{type(exc).__name__}: {exc}\n{tb}"
+            _MUSETALK["load_ms"] = int((time.perf_counter() - t0) * 1000)
+            if BACKEND == "musetalk":
+                _STATE["error"] = _MUSETALK["error"]
+                _STATE["load_ms"] = _MUSETALK["load_ms"]
+            print(tb, flush=True)
+            raise
+
+
+def load_backend(backend: str | None = None) -> None:
+    target = (backend or BACKEND).strip().lower()
+    if target == "musetalk":
+        _load_musetalk()
+        return
+    _load_ditto()
 
 
 def _decode_media(inp: dict, b64_key: str, url_key: str, suffix: str, dest_dir: Path) -> Path | None:
@@ -749,45 +815,51 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     }
 
 
-def run_musetalk_batch(face: Path, audio: Path, out: Path) -> None:
-    repo = Path(os.environ.get("MUSETALK_REPO", "/opt/MuseTalk"))
-    script = repo / "scripts" / "inference.py"
-    if not script.is_file():
-        raise FileNotFoundError(f"MuseTalk inference script missing: {script}")
-    ckpt = _STATE["ckpt"]
-    cmd = [
-        sys.executable, str(script),
-        "--video_path", str(face),
-        "--audio_path", str(audio),
-        "--result_dir", str(out.parent),
-    ]
-    env = os.environ.copy()
-    env["MUSETALK_CKPT"] = str(ckpt)
-    subprocess.run(cmd, check=True, cwd=str(repo), env=env)
-    produced = sorted(out.parent.glob("*.mp4"))
-    if not produced:
-        raise RuntimeError("MuseTalk produced no MP4")
-    produced[-1].replace(out)
+def run_musetalk_batch(face: Path, audio: Path, out: Path, inp: dict | None = None) -> dict:
+    engine = _MUSETALK.get("engine")
+    if engine is None:
+        raise RuntimeError("MuseTalk engine is not loaded")
+    return engine.run_batch(
+        face,
+        audio,
+        out,
+        inp or {},
+        writer_cls=FastFFmpegWriter,
+        mux_fn=_mux,
+        encoder_fn=_encoder,
+    )
 
 
-def telemetry(infer_ms: int, audio_sec: float) -> dict:
+def telemetry(infer_ms: int, audio_sec: float, backend: str | None = None) -> dict:
+    backend = backend or _STATE["backend"]
     rtf = (infer_ms / 1000.0) / audio_sec if audio_sec > 0 else None
+    if backend == "musetalk":
+        load_ms = _MUSETALK["load_ms"]
+        runtime = "musetalk"
+        cfg = None
+        weights_source = _MUSETALK["weights_source"]
+    else:
+        load_ms = _STATE["load_ms"]
+        runtime = _STATE["runtime"]
+        cfg = Path(_STATE["cfg"]).name if _STATE.get("cfg") else None
+        weights_source = _STATE["weights_source"]
     return {
-        "load_ms": _STATE["load_ms"],
+        "load_ms": load_ms,
         "infer_ms": infer_ms,
         "audio_sec": round(audio_sec, 3),
         "rtf": None if rtf is None else round(rtf, 4),
         "gpu_name": gpu_name(),
-        "backend": _STATE["backend"],
-        "runtime": _STATE["runtime"],
-        "cfg": Path(_STATE["cfg"]).name if _STATE.get("cfg") else None,
-        "weights_source": _STATE["weights_source"],
+        "backend": backend,
+        "runtime": runtime,
+        "cfg": cfg,
+        "weights_source": weights_source,
         "worker_uptime_ms": int((time.perf_counter() - WORKER_BOOT) * 1000),
     }
 
 
 def handle_batch(inp: dict) -> dict:
-    load_backend()
+    backend = _resolve_backend(inp)
+    load_backend(backend)
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         face = _face_path(inp, work)
@@ -796,14 +868,13 @@ def handle_batch(inp: dict) -> dict:
             raise ValueError("batch mode requires audio_b64 or audio_url")
         out = work / "result.mp4"
         t0 = time.perf_counter()
-        stages = None
-        if BACKEND == "musetalk":
-            run_musetalk_batch(face, audio, out)
+        if backend == "musetalk":
+            stages = run_musetalk_batch(face, audio, out, inp)
         else:
             stages = run_ditto_batch(face, audio, out, inp)
         infer_ms = int((time.perf_counter() - t0) * 1000)
         audio_sec = _audio_seconds(audio)
-        tel = telemetry(infer_ms, audio_sec)
+        tel = telemetry(infer_ms, audio_sec, backend=backend)
         if stages:
             tel.update(stages)
         jpeg_only = bool(stages and stages.get("encoder") == "jpeg_only")
@@ -852,8 +923,9 @@ def _install_tap(sdk) -> _FrameTap:
 def handle_live(inp: dict):
     """Yield frame batches. RunPod streams generator yields to /stream."""
     global _JOB_FACE_CACHE_HIT
-    load_backend()
-    if BACKEND == "musetalk":
+    backend = _resolve_backend(inp)
+    load_backend(backend)
+    if backend == "musetalk":
         yield {"error": "live streaming is implemented for Ditto; set MODEL_BACKEND=ditto"}
         return
     face_id = inp.get("face_id") or "default"
@@ -945,15 +1017,29 @@ def handler(job):
     mode = (inp.get("mode") or "batch").lower()
     try:
         if mode == "health":
+            backend = _resolve_backend(inp)
             try:
-                load_backend()
+                load_backend(backend)
             except Exception:
                 pass
+            if backend == "musetalk":
+                yield {
+                    "mode": "health",
+                    "ready": _MUSETALK["ready"],
+                    "error": _MUSETALK["error"],
+                    "backend": "musetalk",
+                    "runtime": "musetalk" if _MUSETALK["ready"] else None,
+                    "weights_source": _MUSETALK["weights_source"],
+                    "load_ms": _MUSETALK["load_ms"],
+                    "gpu_name": gpu_name(),
+                    "faces_cached": sorted(_FACE_CACHE),
+                }
+                return
             yield {
                 "mode": "health",
                 "ready": _STATE["ready"],
                 "error": _STATE["error"],
-                "backend": _STATE["backend"],
+                "backend": "ditto",
                 "runtime": _STATE["runtime"],
                 "weights_source": _STATE["weights_source"],
                 "load_ms": _STATE["load_ms"],
