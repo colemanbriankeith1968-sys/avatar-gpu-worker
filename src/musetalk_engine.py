@@ -51,8 +51,14 @@ def landmarks_to_pixels(landmarks, width: int, height: int) -> np.ndarray:
     """Convert MediaPipe normalized landmarks to an (N, 2) pixel array."""
     pts = []
     for lm in landmarks:
-        x = float(getattr(lm, "x", lm[0]))
-        y = float(getattr(lm, "y", lm[1]))
+        # MediaPipe NormalizedLandmark is not subscriptable; getattr's default
+        # argument is evaluated eagerly, so lm[0] would raise TypeError.
+        if hasattr(lm, "x") and hasattr(lm, "y"):
+            x = float(lm.x)
+            y = float(lm.y)
+        else:
+            x = float(lm[0])
+            y = float(lm[1])
         pts.append((x * width, y * height))
     return np.asarray(pts, dtype=np.float32)
 

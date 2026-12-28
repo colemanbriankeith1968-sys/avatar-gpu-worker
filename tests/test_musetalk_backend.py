@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -133,6 +134,22 @@ class EnsureMuseTalkTests(unittest.TestCase):
             )
             self.assertTrue((path / "sd-vae" / "config.json").is_file())
             self.assertTrue((path / "whisper" / "config.json").is_file())
+
+
+class LandmarkConversionTests(unittest.TestCase):
+    def test_landmarks_to_pixels_accepts_non_subscriptable_xy_objects(self):
+        landmarks = [
+            SimpleNamespace(x=0.25, y=0.5),
+            SimpleNamespace(x=0.0, y=1.0),
+        ]
+        pixels = musetalk_engine.landmarks_to_pixels(landmarks, 200, 100)
+        self.assertEqual(pixels.shape, (2, 2))
+        self.assertEqual(pixels.dtype, np.float32)
+        np.testing.assert_allclose(pixels, [[50.0, 50.0], [0.0, 100.0]])
+
+    def test_landmarks_to_pixels_still_accepts_xy_pairs(self):
+        pixels = musetalk_engine.landmarks_to_pixels([(0.25, 0.5), (0.0, 1.0)], 200, 100)
+        np.testing.assert_allclose(pixels, [[50.0, 50.0], [0.0, 100.0]])
 
 
 class MaskBlendTests(unittest.TestCase):
