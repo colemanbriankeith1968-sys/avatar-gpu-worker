@@ -93,7 +93,10 @@ def load_backend() -> None:
             repo = os.environ.get("DITTO_REPO", "/opt/ditto-talkinghead")
             if repo not in sys.path:
                 sys.path.insert(0, repo)
-            from stream_pipeline_offline import StreamSDK
+            if "online" in cfg.name:
+                from stream_pipeline_online import StreamSDK
+            else:
+                from stream_pipeline_offline import StreamSDK
 
             sdk = StreamSDK(str(cfg), str(data_root))
             _STATE["sdk"] = sdk
@@ -190,6 +193,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path) -> None:
     sdk.setup(str(face), str(out))
     wav, _sr = librosa.core.load(str(audio), sr=16000)
     num_f = math.ceil(len(wav) / 16000 * 25)
+    print(f"ditto batch expected frames: {num_f}", flush=True)
     sdk.setup_Nd(N_d=num_f)
     if getattr(sdk, "online_mode", False):
         import numpy as np
@@ -209,7 +213,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path) -> None:
     tmp = Path(getattr(sdk, "tmp_output_path", ""))
     if tmp.is_file():
         _mux(tmp, audio, out)
-    elif not out.is_file():
+    if not out.is_file() or out.stat().st_size <= 0:
         raise RuntimeError("Ditto finished without writing a video")
 
 
@@ -244,6 +248,7 @@ def telemetry(infer_ms: int, audio_sec: float) -> dict:
         "gpu_name": gpu_name(),
         "backend": _STATE["backend"],
         "runtime": _STATE["runtime"],
+        "cfg": Path(_STATE["cfg"]).name if _STATE.get("cfg") else None,
         "weights_source": _STATE["weights_source"],
         "worker_uptime_ms": int((time.perf_counter() - WORKER_BOOT) * 1000),
     }

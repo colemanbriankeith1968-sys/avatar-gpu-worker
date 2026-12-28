@@ -66,18 +66,53 @@ def ensure_ditto() -> tuple[Path, str, int]:
 def ditto_runtime_paths(ckpt: Path) -> tuple[Path, Path, str]:
     """Pick TensorRT Ampere+ engines when present, else PyTorch checkpoints.
 
-    Returns (data_root, cfg_pkl, runtime_name). Online cfg is preferred for live;
-    caller may override cfg.
+    Returns (data_root, cfg_pkl, runtime_name).
+
+    Optional env overrides (no rebuild required):
+      DITTO_RUNTIME=auto|tensorrt|pytorch   default auto
+      DITTO_CFG=online|offline              default online
+
+    Default remains ditto_trt_Ampere_Plus + v0.4_hubert_cfg_trt_online.pkl
+    when those files are present.
     """
+    runtime = (os.environ.get("DITTO_RUNTIME") or "auto").strip().lower()
+    cfg_mode = (os.environ.get("DITTO_CFG") or "online").strip().lower()
+    if runtime not in ("auto", "tensorrt", "pytorch"):
+        raise ValueError(f"DITTO_RUNTIME must be auto, tensorrt, or pytorch; got {runtime!r}")
+    if cfg_mode not in ("online", "offline"):
+        raise ValueError(f"DITTO_CFG must be online or offline; got {cfg_mode!r}")
+
     trt = ckpt / "ditto_trt_Ampere_Plus"
     online = ckpt / "ditto_cfg" / "v0.4_hubert_cfg_trt_online.pkl"
     offline = ckpt / "ditto_cfg" / "v0.4_hubert_cfg_trt.pkl"
     pt = ckpt / "ditto_pytorch"
     pt_cfg = ckpt / "ditto_cfg" / "v0.4_hubert_cfg_pytorch.pkl"
-    if trt.is_dir() and (online.is_file() or offline.is_file()):
-        cfg = online if online.is_file() else offline
-        return trt, cfg, "tensorrt"
-    if pt.is_dir() and pt_cfg.is_file():
+
+    def _trt_cfg() -> Path:
+        if cfg_mode == "offline":
+            if not offline.is_file():
+                raise FileNotFoundError(f"DITTO_CFG=offline but missing {offline}")
+            return offline
+        if online.is_file():
+            return online
+        if offline.is_file():
+            return offline
+        raise FileNotFoundError(f"No TensorRT Ditto cfg under {ckpt / 'ditto_cfg'}")
+
+    trt_ready = trt.is_dir() and (online.is_file() or offline.is_file())
+    pt_ready = pt.is_dir() and pt_cfg.is_file()
+
+    if runtime == "tensorrt":
+        if not trt_ready:
+            raise FileNotFoundError(f"DITTO_RUNTIME=tensorrt but TensorRT engines/cfg missing under {ckpt}")
+        return trt, _trt_cfg(), "tensorrt"
+    if runtime == "pytorch":
+        if not pt_ready:
+            raise FileNotFoundError(f"DITTO_RUNTIME=pytorch but PyTorch weights/cfg missing under {ckpt}")
+        return pt, pt_cfg, "pytorch"
+    if trt_ready:
+        return trt, _trt_cfg(), "tensorrt"
+    if pt_ready:
         return pt, pt_cfg, "pytorch"
     raise FileNotFoundError(f"No usable Ditto runtime under {ckpt}")
 
