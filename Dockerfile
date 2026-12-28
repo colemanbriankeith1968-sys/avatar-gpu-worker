@@ -33,37 +33,40 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git git-lfs ffmpeg libgl1 libglib2.0-0 curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && ln -sf /usr/bin/python3.10 /usr/bin/python \
-    && python -m pip install --upgrade pip setuptools wheel \
+    && python -m pip install --upgrade pip setuptools wheel uv \
     && git lfs install
 
 WORKDIR /app
 
 # PyTorch CUDA 12.1 wheels. TensorRT 8.6.1 matches the published Ditto engines.
 # tensorrt 8.6.1 is an sdist metapackage; the real libs live on pypi.nvidia.com.
-RUN python -m pip install \
+RUN uv pip install --system --no-cache \
         torch==2.1.2 torchvision==0.16.2 torchaudio==2.1.2 \
         --index-url https://download.pytorch.org/whl/cu121 \
-    && python -m pip install \
+    && uv pip install --system --no-cache \
+        --extra-index-url https://pypi.nvidia.com \
+        --index-strategy unsafe-best-match \
         runpod==1.7.7 \
         numpy==1.26.4 \
+        scipy==1.13.1 \
         librosa==0.10.2.post1 \
-        soundfile \
-        tqdm \
-        filetype \
-        imageio \
-        imageio-ffmpeg \
-        opencv-python-headless \
+        soundfile==0.12.1 \
+        tqdm==4.66.5 \
+        filetype==1.2.0 \
+        imageio==2.35.1 \
+        imageio-ffmpeg==0.5.1 \
+        opencv-python-headless==4.10.0.84 \
+        opencv-contrib-python-headless==4.10.0.84 \
         scikit-image==0.24.0 \
-        huggingface_hub \
-        requests \
+        huggingface-hub==0.26.5 \
+        requests==2.32.3 \
         cuda-python==12.6.2.post1 \
-        colored \
-        polygraphy \
-        cython \
+        colored==2.2.4 \
+        polygraphy==0.49.9 \
+        cython==3.0.11 \
         onnxruntime-gpu==1.18.0 \
         mediapipe==0.10.21 \
-        tensorrt==8.6.1.post1 \
-        --extra-index-url https://pypi.nvidia.com
+        tensorrt==8.6.1.post1
 
 RUN git clone --depth 1 https://github.com/antgroup/ditto-talkinghead.git ${DITTO_REPO} \
     && cd ${DITTO_REPO} \
