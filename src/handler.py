@@ -19,6 +19,24 @@ import traceback
 import urllib.request
 from pathlib import Path
 
+import numpy as np
+
+# Compatibility shim for antgroup/ditto-talkinghead when running on numpy 1.26.x
+for _alias, _target in (
+    ("atan2", "arctan2"),
+    ("atan", "arctan"),
+    ("asin", "arcsin"),
+    ("acos", "arccos"),
+    ("asinh", "arcsinh"),
+    ("acosh", "arccosh"),
+    ("atanh", "arctanh"),
+    ("pow", "power"),
+    ("concat", "concatenate"),
+    ("bitwise_invert", "invert"),
+):
+    if not hasattr(np, _alias) and hasattr(np, _target):
+        setattr(np, _alias, getattr(np, _target))
+
 _SRC_DIR = str(Path(__file__).resolve().parent)
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
@@ -88,8 +106,10 @@ def load_backend() -> None:
         _STATE["ready"] = True
         _STATE["error"] = None
     except Exception as exc:
-        _STATE["error"] = f"{type(exc).__name__}: {exc}"
+        tb = traceback.format_exc()
+        _STATE["error"] = f"{type(exc).__name__}: {exc}\n{tb}"
         _STATE["load_ms"] = int((time.perf_counter() - t0) * 1000)
+        print(tb, flush=True)
         raise
 
 
@@ -399,7 +419,9 @@ def handler(job):
             return
         yield {"error": f"unknown mode {mode!r}; use batch, live, or health"}
     except Exception as exc:
-        yield {"error": f"{type(exc).__name__}: {exc}", "trace": traceback.format_exc()[-1500:]}
+        tb = traceback.format_exc()
+        print(tb, flush=True)
+        yield {"error": f"{type(exc).__name__}: {exc}", "trace": tb}
 
 
 if __name__ == "__main__":
@@ -409,6 +431,7 @@ if __name__ == "__main__":
         load_backend()
     except Exception as exc:
         print(f"model preload failed: {exc}", flush=True)
+        traceback.print_exc()
     import runpod
 
     runpod.serverless.start({
