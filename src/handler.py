@@ -47,6 +47,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 import models as model_store
+from ditto_smile import build_smile_ctrl_info
 from ditto_likeness import (
     apply_putback_mask,
     copy_exp_with_shape,
@@ -965,7 +966,11 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     t_run = time.perf_counter()
     num_f = math.ceil(len(wav) / 16000 * 25)
     print(f"ditto batch expected frames: {num_f}", flush=True)
-    sdk.setup_Nd(N_d=num_f)
+    smile_ctrl, smile_info = build_smile_ctrl_info(wav, num_f, inp)
+    if smile_ctrl is not None:
+        sdk.setup_Nd(N_d=num_f, ctrl_info=smile_ctrl)
+    else:
+        sdk.setup_Nd(N_d=num_f)
     if getattr(sdk, "online_mode", False):
         wav = np.concatenate([np.zeros((chunksize[0] * 640,), dtype=np.float32), wav], 0)
         split_len = int(sum(chunksize) * 0.04 * 16000) + 80
@@ -1017,6 +1022,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         "ditto_likeness_mode": mode,
         "source_kind": "video" if _source_is_video(face) else "image",
         "neutralize_source_lips": bool(neutralize_lips),
+        **({"ditto_smile": smile_info} if smile_info else {}),
     }
 
 
