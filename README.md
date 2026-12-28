@@ -35,7 +35,10 @@ Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk`. MuseTalk cod
 ```
 
 Batch returns `mp4_b64` plus telemetry: `load_ms`, `infer_ms`, `audio_sec`, `rtf`, `gpu_name`, `runtime`, `cfg`.
+Ditto batch telemetry also includes stage timings (`setup_ms`, `audio_load_ms`, `run_ms`, `close_ms`, `mux_ms`), `face_cache_hit`, `sampling_timesteps`, and `chunksize`.
 `image_url` / `audio_url` are accepted instead of base64. A previously seen `face_id` can omit the image.
+
+Optional Ditto request fields (no rebuild): `sampling_timesteps` (clamped to 5–50), `chunksize` (3 ints), `overlap_v2`, `max_size`, `crop_scale`, `emo`, `fade_in`, `fade_out`, and `trim_to_audio` (default `true`, muxes with ffmpeg `-shortest`).
 
 ```json
 {
@@ -47,7 +50,7 @@ Batch returns `mp4_b64` plus telemetry: `load_ms`, `infer_ms`, `audio_sec`, `rtf
 }
 ```
 
-Live yields JPEG frames. RunPod streams generator yields from `/stream`. Face setup is cached per `face_id` on the worker.
+Live yields JPEG frames. RunPod streams generator yields from `/stream`. Face PNG paths are cached per `face_id` on the worker. Ditto `avatar_registrar` / `source_info` is also cached in memory by image SHA-256 (up to 16 entries) so warm requests skip face detection and appearance encoding.
 
 ## Weights
 
@@ -59,6 +62,8 @@ Default Ditto runtime is TensorRT Ampere+ with `v0.4_hubert_cfg_trt_online.pkl`.
 
 - `DITTO_RUNTIME=auto` (default), `tensorrt`, or `pytorch`
 - `DITTO_CFG=online` (default) or `offline`
+- `DITTO_SAMPLING_TIMESTEPS=15` (default, clamped to 5–50; Ditto's own default is 50)
+- `DITTO_CHUNKSIZE=3,5,2` (default online chunk triple)
 
 The worker imports `stream_pipeline_online` when the selected cfg name contains `online`, otherwise `stream_pipeline_offline`.
 
