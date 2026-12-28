@@ -117,12 +117,51 @@ def ditto_runtime_paths(ckpt: Path) -> tuple[Path, Path, str]:
     raise FileNotFoundError(f"No usable Ditto runtime under {ckpt}")
 
 
+MUSETALK_MARKERS = (
+    "musetalkV15/unet.pth",
+    "musetalkV15/musetalk.json",
+    "sd-vae/config.json",
+    "whisper/config.json",
+)
+
+
+def _has_musetalk(root: Path) -> bool:
+    return all((root / marker).is_file() for marker in MUSETALK_MARKERS)
+
+
 def ensure_musetalk() -> tuple[Path, str, int]:
+    """Return (checkpoint_dir, source, elapsed_ms) for MuseTalk 1.5 inference weights."""
     t0 = time.perf_counter()
+    model_root = os.environ.get("MODEL_ROOT", "/runpod-volume/models")
     for cand in _candidates("musetalk"):
-        if (cand / "musetalkV15").exists() or (cand / "musetalk").exists():
-            return cand, "volume_or_cache", int((time.perf_counter() - t0) * 1000)
-    raise FileNotFoundError(
-        "MuseTalk 1.5 weights not found under MODEL_ROOT/musetalk. "
-        "Fallback is wired but weights are not auto-downloaded in Milestone 2."
+        if _has_musetalk(cand):
+            src = "volume" if str(cand).startswith(model_root) else "cache"
+            return cand, src, int((time.perf_counter() - t0) * 1000)
+
+    if os.environ.get("ALLOW_MODEL_DOWNLOAD", "1") != "1":
+        raise FileNotFoundError("MuseTalk 1.5 checkpoints not found and ALLOW_MODEL_DOWNLOAD!=1")
+
+    dest = Path(os.environ.get("MODEL_CACHE", "/models")) / "musetalk"
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "sd-vae").mkdir(parents=True, exist_ok=True)
+    (dest / "whisper").mkdir(parents=True, exist_ok=True)
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        repo_id="TMElyralab/MuseTalk",
+        local_dir=str(dest),
+        allow_patterns=["musetalkV15/musetalk.json", "musetalkV15/unet.pth"],
     )
+    snapshot_download(
+        repo_id="stabilityai/sd-vae-ft-mse",
+        local_dir=str(dest / "sd-vae"),
+        allow_patterns=["config.json", "diffusion_pytorch_model.bin"],
+    )
+    snapshot_download(
+        repo_id="openai/whisper-tiny",
+        local_dir=str(dest / "whisper"),
+        allow_patterns=["config.json", "pytorch_model.bin", "preprocessor_config.json"],
+    )
+    if not _has_musetalk(dest):
+        raise FileNotFoundError(f"Downloaded MuseTalk repos but checkpoint markers missing under {dest}")
+    return dest, "download", int((time.perf_counter() - t0) * 1000)

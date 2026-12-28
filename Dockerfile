@@ -66,7 +66,12 @@ RUN uv pip install --system --no-cache \
         cython==3.0.11 \
         onnxruntime-gpu==1.18.0 \
         mediapipe==0.10.21 \
-        tensorrt==8.6.1.post1
+        tensorrt==8.6.1.post1 \
+        diffusers==0.30.2 \
+        transformers==4.39.2 \
+        accelerate==0.28.0 \
+        einops==0.8.1 \
+        omegaconf==2.3.0
 
 RUN git clone --depth 1 https://github.com/antgroup/ditto-talkinghead.git ${DITTO_REPO} \
     && cd ${DITTO_REPO} \
@@ -83,7 +88,7 @@ COPY src /app/src
 COPY scripts /app/scripts
 RUN chmod +x /app/scripts/*.sh
 
-ENV PYTHONPATH=/app/src:/app:/opt/ditto-talkinghead
+ENV PYTHONPATH=/app/src:/app:/opt/ditto-talkinghead:/opt/MuseTalk
 
 # NVIDIA CUDA images set ENTRYPOINT to nvidia_entrypoint.sh, which can abort
 # the container on driver checks before the handler starts. Clear it so CMD runs.

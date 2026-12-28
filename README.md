@@ -4,7 +4,7 @@ Milestone 2 scaffold for Brian Coleman's Commercial Avatar Platform.
 One RunPod Serverless container serves batch MP4 generation and live chunked audio-to-frame.
 
 Primary model: **Ditto** (Apache-2.0, [antgroup/ditto-talkinghead](https://github.com/antgroup/ditto-talkinghead)).
-Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk`. MuseTalk code is MIT; its README says commercial use of the weights needs HDTF confirmation.
+Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk` or per-request `"backend": "musetalk"`. MuseTalk code is MIT; its README says commercial use of the weights needs HDTF confirmation. One warm worker can keep Ditto loaded and lazy-load MuseTalk on the first MuseTalk request.
 
 ## Layout
 
@@ -13,6 +13,7 @@ Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk`. MuseTalk cod
 | `Dockerfile` | CUDA 12.1, Python 3.10, PyTorch, Ditto, optional MuseTalk |
 | `src/handler.py` | Serverless entrypoint: `batch`, `live`, `health` |
 | `src/models.py` | Weights from `/runpod-volume/models`, else download on cold start |
+| `src/musetalk_engine.py` | Warm in-process MuseTalk 1.5 FP16 engine |
 | `bench/run_benchmark.py` | Cold/warm latency, scale-to-zero, cost/min. Read-only unless `--endpoint-id` |
 | `client/canvas_idle_loop.html` | Single-canvas no-flash idle loop harness |
 | `client/canvas_idle_loop.js` | Double-buffered `requestVideoFrameCallback` loop + luma flash detector |
@@ -29,7 +30,10 @@ Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk`. MuseTalk cod
     "mode": "batch",
     "face_id": "liora-navy-suit",
     "image_b64": "<png>",
-    "audio_b64": "<wav>"
+    "audio_b64": "<wav>",
+    "backend": "musetalk",
+    "batch_size": 16,
+    "encoder": "ultrafast"
   }
 }
 ```
@@ -57,6 +61,8 @@ Live yields JPEG frames. RunPod streams generator yields from `/stream`. Face PN
 1. `/runpod-volume/models/ditto` if a network volume is attached.
 2. `/models/ditto` if already downloaded on this worker.
 3. Hugging Face `digital-avatar/ditto-talkinghead` when `ALLOW_MODEL_DOWNLOAD=1` (default). Download during handler start is billed.
+
+MuseTalk 1.5 looks for `musetalkV15/unet.pth`, `musetalkV15/musetalk.json`, `sd-vae/config.json`, and `whisper/config.json` under `MODEL_ROOT/musetalk` or `MODEL_CACHE/musetalk`. Missing files download from `TMElyralab/MuseTalk`, `stabilityai/sd-vae-ft-mse`, and `openai/whisper-tiny` when `ALLOW_MODEL_DOWNLOAD=1`.
 
 Default Ditto runtime is TensorRT Ampere+ with `v0.4_hubert_cfg_trt_online.pkl`. Override without rebuilding:
 
@@ -114,7 +120,7 @@ Open `client/canvas_idle_loop.html`, choose the Navy Suit idle loop, and optiona
 ## Local syntax check
 
 ```bash
-python3 -m py_compile src/handler.py src/models.py bench/run_benchmark.py
+python3 -m py_compile src/handler.py src/models.py src/musetalk_engine.py bench/run_benchmark.py
 node --check client/canvas_idle_loop.js
 bash -n scripts/fetch_models.sh
 ```
