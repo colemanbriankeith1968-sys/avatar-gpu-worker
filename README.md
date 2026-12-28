@@ -50,6 +50,7 @@ Ditto can also take a looping source video and likeness-preserving paste modes:
 - `source_video_base64`: base64 MP4 such as a 25 fps `idle_smooth.mp4`. `source_image_base64` / `image_b64` stay valid; at least one source is required.
 - `ditto_likeness_mode`: `default` (original PutBack mask), `lower_face` (keep source eyes/forehead, generate mouth/jaw), or `full_tuned` (full face with reduced pose).
 - Fine-tuning: `ditto_mask_y_start` (0.51), `ditto_mask_y_end` (0.59), `ditto_pose_scale` (0.20), `ditto_exp_scale` (0.90).
+- `neutralize_source_lips` (default `false`): keep the source video's eyes, brows, smile, cheeks, and head motion, and replace only Ditto's 6 lip keypoints `[6, 12, 14, 17, 19, 20]` on the driving mix with a constant closed-mouth reference so audio drives the mouth. Optional `neutral_mouth_image_base64` supplies that closed-mouth portrait; otherwise the worker picks the most-closed-mouth frame from the source video. Source `x_s_info` / `f_s` stay intact so `warp_f3d` still uses the true per-frame `kp_source`.
 
 `lower_face` sets `use_d_keys=("exp",)` so pitch/yaw/roll/t stay on the source video. The selected mode is echoed in the response and telemetry.
 

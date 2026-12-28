@@ -186,6 +186,21 @@ def _as_float(value: Any, default: float) -> float:
     return float(value)
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return bool(value)
+
+
 @dataclass
 class JobInput:
     """Validated serverless job input.
@@ -214,6 +229,8 @@ class JobInput:
     ditto_mask_y_end: float = 0.59
     ditto_pose_scale: float = 0.20
     ditto_exp_scale: float = 0.90
+    neutralize_source_lips: bool = False
+    neutral_mouth_image_base64: Optional[str] = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def resolved_image_base64(self) -> Optional[str]:
@@ -246,6 +263,11 @@ class JobInput:
         out["ditto_mask_y_end"] = self.ditto_mask_y_end
         out["ditto_pose_scale"] = self.ditto_pose_scale
         out["ditto_exp_scale"] = self.ditto_exp_scale
+        out["neutralize_source_lips"] = self.neutralize_source_lips
+        if self.neutral_mouth_image_base64:
+            out["neutral_mouth_image_base64"] = self.neutral_mouth_image_base64
+        elif "neutral_mouth_image_base64" in out and not self.neutral_mouth_image_base64:
+            out["neutral_mouth_image_base64"] = None
         return out
 
     @classmethod
@@ -297,6 +319,8 @@ class JobInput:
             ditto_mask_y_end=y_end,
             ditto_pose_scale=pose_scale,
             ditto_exp_scale=exp_scale,
+            neutralize_source_lips=_as_bool(raw.get("neutralize_source_lips"), False),
+            neutral_mouth_image_base64=_as_optional_str(raw.get("neutral_mouth_image_base64")),
             extra={k: v for k, v in raw.items() if k not in _JOB_INPUT_KEYS},
         )
         if require_source and mode in ("batch", "live") and not job.has_source_media():
@@ -327,4 +351,6 @@ _JOB_INPUT_KEYS = {
     "ditto_mask_y_end",
     "ditto_pose_scale",
     "ditto_exp_scale",
+    "neutralize_source_lips",
+    "neutral_mouth_image_base64",
 }
