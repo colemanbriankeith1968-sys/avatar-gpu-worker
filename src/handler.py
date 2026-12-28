@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import urllib.request
@@ -67,6 +68,13 @@ _SOURCE_INFO_CACHE_MAX = 16
 _JOB_FACE_CACHE_HIT = False
 _DEFAULT_CHUNKSIZE = (3, 5, 2)
 _SETUP_OPTIONAL_KEYS = ("overlap_v2", "max_size", "crop_scale", "emo", "fade_in", "fade_out")
+_VALID_ENCODERS = ("ultrafast", "nvenc", "jpeg_only", "imageio")
+_PIPELINE_STAGES = ("audio2motion", "motion_stitch", "warp_f3d", "decode_f3d", "putback", "writer")
+_PIPELINE_LOCK = threading.Lock()
+_PIPELINE_MS: dict[str, dict[str, float | int]] = {
+    stage: {"total_ms": 0.0, "calls": 0} for stage in _PIPELINE_STAGES
+}
+_NVENC_OK: bool | None = None
 
 
 def gpu_name() -> str:
@@ -121,6 +129,301 @@ def _chunksize(inp: dict | None = None) -> tuple[int, int, int]:
     if env:
         return _parse_chunksize(env)
     return _DEFAULT_CHUNKSIZE
+
+
+def _encoder(inp: dict | None = None) -> str:
+    """Resolve batch video encoder from request, env DITTO_ENCODER, or ultrafast."""
+    inp = inp or {}
+    raw = inp.get("encoder")
+    if raw is None or raw == "":
+        raw = os.environ.get("DITTO_ENCODER", "ultrafast")
+    enc = str(raw).strip().lower()
+    if enc not in _VALID_ENCODERS:
+        return "ultrafast"
+    return enc
+
+
+def _reset_pipeline_ms() -> None:
+    with _PIPELINE_LOCK:
+        for stage in _PIPELINE_STAGES:
+            _PIPELINE_MS[stage] = {"total_ms": 0.0, "calls": 0}
+
+
+def _pipeline_ms_snapshot() -> dict:
+    out = {}
+    with _PIPELINE_LOCK:
+        for stage in _PIPELINE_STAGES:
+            calls = int(_PIPELINE_MS[stage]["calls"])
+            total = float(_PIPELINE_MS[stage]["total_ms"])
+            out[stage] = {
+                "total_ms": int(round(total)),
+                "calls": calls,
+                "avg_ms": round((total / calls) if calls else 0.0, 3),
+            }
+    return out
+
+
+def _record_pipeline_ms(stage: str, elapsed_ms: float) -> None:
+    with _PIPELINE_LOCK:
+        stats = _PIPELINE_MS.setdefault(stage, {"total_ms": 0.0, "calls": 0})
+        stats["total_ms"] = float(stats["total_ms"]) + float(elapsed_ms)
+        stats["calls"] = int(stats["calls"]) + 1
+
+
+class _TimingProxy:
+    """Time a Ditto callable while forwarding attributes and assignment to inner."""
+
+    def __init__(self, inner, stage: str):
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_stage", stage)
+
+    def __call__(self, *args, **kwargs):
+        t0 = time.perf_counter()
+        try:
+            return self._inner(*args, **kwargs)
+        finally:
+            _record_pipeline_ms(self._stage, (time.perf_counter() - t0) * 1000.0)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __setattr__(self, name, value):
+        if name in ("_inner", "_stage"):
+            object.__setattr__(self, name, value)
+            return
+        setattr(self._inner, name, value)
+
+    def __delattr__(self, name):
+        if name in ("_inner", "_stage"):
+            object.__delattr__(self, name)
+            return
+        delattr(self._inner, name)
+
+
+def _unwrap_timing(obj):
+    if isinstance(obj, _TimingProxy):
+        return obj._inner
+    return obj
+
+
+def _wrap_sdk_pipeline(sdk) -> None:
+    """Wrap Ditto's persistent stage callables so per-job timings can accumulate."""
+    for name in ("audio2motion", "motion_stitch", "warp_f3d", "decode_f3d", "putback"):
+        comp = getattr(sdk, name, None)
+        if comp is None or isinstance(comp, _TimingProxy):
+            continue
+        try:
+            setattr(sdk, name, _TimingProxy(comp, name))
+        except Exception as exc:
+            print(f"pipeline wrap skipped for {name}: {exc}", flush=True)
+
+
+def _wrap_writer(sdk) -> None:
+    writer = getattr(sdk, "writer", None)
+    if writer is None or isinstance(writer, _TimingProxy):
+        return
+    try:
+        sdk.writer = _TimingProxy(writer, "writer")
+    except Exception as exc:
+        print(f"pipeline wrap skipped for writer: {exc}", flush=True)
+
+
+def _close_quietly(obj) -> None:
+    inner = _unwrap_timing(obj)
+    if inner is None or not hasattr(inner, "close"):
+        return
+    try:
+        inner.close()
+    except Exception:
+        pass
+
+
+def _as_rgb_uint8(img, fmt: str = "rgb") -> np.ndarray:
+    frame = np.asarray(img)
+    if frame.ndim != 3 or frame.shape[2] < 3:
+        raise ValueError(f"expected HxWx3 frame, got shape {getattr(frame, 'shape', None)}")
+    frame = frame[..., :3]
+    if fmt == "bgr":
+        frame = frame[..., ::-1]
+    if frame.dtype != np.uint8:
+        frame = np.clip(frame, 0, 255).astype(np.uint8)
+    h, w = frame.shape[:2]
+    if h % 2 or w % 2:
+        frame = frame[: h - (h % 2), : w - (w % 2)]
+    return np.ascontiguousarray(frame)
+
+
+def _nvenc_available() -> bool:
+    """Return True when h264_nvenc can actually open; cache the probe result."""
+    global _NVENC_OK
+    if _NVENC_OK is not None:
+        return _NVENC_OK
+    try:
+        probe = subprocess.run(
+            [
+                "ffmpeg", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
+                "-frames:v", "1",
+                "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-cq", "23",
+                "-pix_fmt", "yuv420p", "-f", "null", "-",
+            ],
+            capture_output=True,
+            timeout=8,
+        )
+        _NVENC_OK = probe.returncode == 0
+    except Exception:
+        _NVENC_OK = False
+    return bool(_NVENC_OK)
+
+
+class FastFFmpegWriter:
+    """Pipe RGB24 frames to ffmpeg, or count JPEG-only frames without writing MP4."""
+
+    def __init__(self, video_path, fps: int = 25, encoder: str = "ultrafast"):
+        self.video_path = str(video_path) if video_path is not None else ""
+        self.fps = int(fps) if fps else 25
+        requested = str(encoder or "ultrafast").strip().lower()
+        if requested not in _VALID_ENCODERS or requested == "imageio":
+            requested = "ultrafast"
+        self.requested_encoder = requested
+        self.encoder = requested
+        self.frames_generated = 0
+        self.proc = None
+        self._width = None
+        self._height = None
+        self._closed = False
+
+    def _ffmpeg_cmd(self, encoder: str) -> list[str]:
+        cmd = [
+            "ffmpeg", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{self._width}x{self._height}",
+            "-r", str(self.fps),
+            "-i", "-",
+        ]
+        if encoder == "nvenc":
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-cq", "23", "-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23", "-pix_fmt", "yuv420p"]
+        cmd.append(self.video_path)
+        return cmd
+
+    def _spawn(self, encoder: str):
+        if not self.video_path:
+            raise RuntimeError("FastFFmpegWriter requires an output path")
+        parent = Path(self.video_path).parent
+        if str(parent):
+            parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.Popen(
+            self._ffmpeg_cmd(encoder),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.perf_counter() + 0.15
+        while time.perf_counter() < deadline:
+            rc = proc.poll()
+            if rc is not None:
+                err = b""
+                try:
+                    err = proc.stderr.read() if proc.stderr is not None else b""
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    f"ffmpeg {encoder} failed to start (exit {rc}): {err.decode('utf-8', 'replace')[:400]}"
+                )
+            time.sleep(0.01)
+        return proc
+
+    def _start(self) -> None:
+        if self.encoder == "nvenc":
+            if not _nvenc_available():
+                print("h264_nvenc failed to start, falling back to ultrafast", flush=True)
+                self.encoder = "ultrafast"
+            else:
+                try:
+                    self.proc = self._spawn("nvenc")
+                    return
+                except Exception as exc:
+                    print(f"h264_nvenc failed to start, falling back to ultrafast: {exc}", flush=True)
+                    self.encoder = "ultrafast"
+        self.proc = self._spawn("ultrafast")
+
+    def _write_rgb(self, frame: np.ndarray) -> None:
+        if self.proc is None or self.proc.stdin is None:
+            raise RuntimeError("ffmpeg writer is not running")
+        self.proc.stdin.write(frame.tobytes())
+
+    def _restart_ultrafast(self, frame: np.ndarray) -> None:
+        self._close_proc(ignore_errors=True)
+        self.encoder = "ultrafast"
+        self.proc = self._spawn("ultrafast")
+        self._write_rgb(frame)
+
+    def __call__(self, img, fmt="bgr"):
+        if self._closed:
+            return
+        if self.encoder == "jpeg_only":
+            import cv2
+
+            frame = np.asarray(img)
+            bgr = frame[..., ::-1] if fmt != "bgr" else frame
+            cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            self.frames_generated += 1
+            return
+        rgb = _as_rgb_uint8(img, fmt=fmt)
+        if self.proc is None:
+            self._height, self._width = rgb.shape[:2]
+            self._start()
+        try:
+            self._write_rgb(rgb)
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            if self.requested_encoder == "nvenc" and self.encoder == "nvenc":
+                print(f"h264_nvenc write failed, falling back to ultrafast: {exc}", flush=True)
+                self._restart_ultrafast(rgb)
+            else:
+                raise
+        self.frames_generated += 1
+
+    def _close_proc(self, ignore_errors: bool = False) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        err = b""
+        try:
+            if proc.stderr is not None:
+                err = proc.stderr.read() or b""
+        except Exception:
+            pass
+        if not ignore_errors and proc.returncode not in (0, None):
+            raise RuntimeError(
+                f"ffmpeg {self.encoder} exited {proc.returncode}: {err.decode('utf-8', 'replace')[:400]}"
+            )
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self.encoder == "jpeg_only":
+            return
+        self._close_proc(ignore_errors=False)
 
 
 def _setup_kwargs(inp: dict | None = None) -> dict:
@@ -252,6 +555,10 @@ def load_backend() -> None:
                 _wrap_avatar_registrar(sdk)
             except Exception as exc:
                 print(f"avatar_registrar cache wrap skipped: {exc}", flush=True)
+            try:
+                _wrap_sdk_pipeline(sdk)
+            except Exception as exc:
+                print(f"pipeline timing wrap skipped: {exc}", flush=True)
             _STATE["sdk"] = sdk
             _STATE["ckpt"] = str(ckpt)
             _STATE["cfg"] = str(cfg)
@@ -373,10 +680,18 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     setup_kwargs = _setup_kwargs(inp)
     chunksize = _chunksize(inp)
     trim_to_audio = bool(inp.get("trim_to_audio", True))
+    encoder = _encoder(inp)
+    _reset_pipeline_ms()
 
     t_setup = time.perf_counter()
     sdk.setup(str(face), str(out), **setup_kwargs)
     setup_ms = int((time.perf_counter() - t_setup) * 1000)
+
+    if encoder != "imageio":
+        _close_quietly(getattr(sdk, "writer", None))
+        tmp_path = getattr(sdk, "tmp_output_path", str(out) + ".tmp.mp4")
+        sdk.writer = FastFFmpegWriter(tmp_path, fps=25, encoder=encoder)
+    _wrap_writer(sdk)
 
     t_audio = time.perf_counter()
     wav, _sr = _load_audio_16k(audio)
@@ -403,14 +718,21 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     sdk.close()
     close_ms = int((time.perf_counter() - t_close) * 1000)
 
+    writer = _unwrap_timing(getattr(sdk, "writer", None))
+    frames_generated = int(getattr(writer, "frames_generated", 0) or 0)
+    effective_encoder = encoder
+    if isinstance(writer, FastFFmpegWriter):
+        effective_encoder = writer.encoder
+
     mux_ms = 0
-    tmp = Path(getattr(sdk, "tmp_output_path", ""))
-    if tmp.is_file():
-        t_mux = time.perf_counter()
-        _mux(tmp, audio, out, trim_to_audio=trim_to_audio)
-        mux_ms = int((time.perf_counter() - t_mux) * 1000)
-    if not out.is_file() or out.stat().st_size <= 0:
-        raise RuntimeError("Ditto finished without writing a video")
+    if encoder != "jpeg_only":
+        tmp = Path(getattr(sdk, "tmp_output_path", ""))
+        if tmp.is_file():
+            t_mux = time.perf_counter()
+            _mux(tmp, audio, out, trim_to_audio=trim_to_audio)
+            mux_ms = int((time.perf_counter() - t_mux) * 1000)
+        if not out.is_file() or out.stat().st_size <= 0:
+            raise RuntimeError("Ditto finished without writing a video")
 
     return {
         "setup_ms": setup_ms,
@@ -421,6 +743,9 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
         "sampling_timesteps": setup_kwargs["sampling_timesteps"],
         "chunksize": list(chunksize),
+        "encoder": effective_encoder,
+        "pipeline_ms": _pipeline_ms_snapshot(),
+        "frames_generated": frames_generated,
     }
 
 
@@ -481,12 +806,15 @@ def handle_batch(inp: dict) -> dict:
         tel = telemetry(infer_ms, audio_sec)
         if stages:
             tel.update(stages)
+        jpeg_only = bool(stages and stages.get("encoder") == "jpeg_only")
         payload = {
             "mode": "batch",
             "face_id": inp.get("face_id") or "default",
-            "mp4_b64": base64.b64encode(out.read_bytes()).decode("ascii"),
+            "mp4_b64": "" if jpeg_only else base64.b64encode(out.read_bytes()).decode("ascii"),
             "telemetry": tel,
         }
+        if jpeg_only:
+            payload["frames_generated"] = int((stages or {}).get("frames_generated") or 0)
         return payload
 
 
@@ -513,8 +841,11 @@ class _FrameTap:
 
 
 def _install_tap(sdk) -> _FrameTap:
-    tap = _FrameTap(getattr(sdk, "writer", None))
+    """Drop Ditto's unused MP4 writer and keep only JPEG frames for live mode."""
+    _close_quietly(getattr(sdk, "writer", None))
+    tap = _FrameTap(None)
     sdk.writer = tap
+    _wrap_writer(sdk)
     return tap
 
 
@@ -541,6 +872,7 @@ def handle_live(inp: dict):
         out = work / "live.mp4"
         setup_kwargs = _setup_kwargs(inp)
         _JOB_FACE_CACHE_HIT = False
+        _reset_pipeline_ms()
         t_setup = time.perf_counter()
         sdk.setup(str(face), str(out), **setup_kwargs)
         setup_ms = int((time.perf_counter() - t_setup) * 1000)
