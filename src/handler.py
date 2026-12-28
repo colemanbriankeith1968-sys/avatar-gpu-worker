@@ -878,12 +878,23 @@ def handle_batch(inp: dict) -> dict:
         if stages:
             tel.update(stages)
         jpeg_only = bool(stages and stages.get("encoder") == "jpeg_only")
+        video_bytes = 0
+        if not jpeg_only and out.is_file():
+            video_bytes = int(out.stat().st_size)
+        # Default True when omitted. Explicit False skips serialization for warm benches.
+        return_video_base64 = inp.get("return_video_base64") is not False
+        encoded = ""
+        if not jpeg_only and return_video_base64:
+            encoded = base64.b64encode(out.read_bytes()).decode("ascii")
         payload = {
             "mode": "batch",
             "face_id": inp.get("face_id") or "default",
-            "mp4_b64": "" if jpeg_only else base64.b64encode(out.read_bytes()).decode("ascii"),
+            "mp4_b64": encoded,
+            "video_bytes": video_bytes,
             "telemetry": tel,
         }
+        if return_video_base64:
+            payload["video_base64"] = encoded
         if jpeg_only:
             payload["frames_generated"] = int((stages or {}).get("frames_generated") or 0)
         return payload

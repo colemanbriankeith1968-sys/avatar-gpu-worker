@@ -38,7 +38,7 @@ Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk` or per-reques
 }
 ```
 
-Batch returns `mp4_b64` plus telemetry: `load_ms`, `infer_ms`, `audio_sec`, `rtf`, `gpu_name`, `runtime`, `cfg`.
+Batch returns `mp4_b64` / `video_base64` plus `video_bytes` and telemetry: `load_ms`, `infer_ms`, `audio_sec`, `rtf`, `gpu_name`, `runtime`, `cfg`. Pass `"return_video_base64": false` to skip base64 encoding on warm benchmark calls; `video_bytes` is still returned.
 Ditto batch telemetry also includes stage timings (`setup_ms`, `audio_load_ms`, `run_ms`, `close_ms`, `mux_ms`), `face_cache_hit`, `sampling_timesteps`, and `chunksize`.
 `image_url` / `audio_url` are accepted instead of base64. A previously seen `face_id` can omit the image.
 

@@ -170,8 +170,12 @@ class MaskBlendTests(unittest.TestCase):
         outside[y1:y2, x1:x2] = False
         self.assertTrue(np.all(mask[outside] == 0.0))
         self.assertEqual(bbox[3] - bbox[1] > 0, True)
-        # extra_margin=10 is applied on the bottom edge before clamping.
+        # Default lower-jaw margin is face-height proportional, then clamped.
         self.assertLessEqual(bbox[3], height)
+        legacy = musetalk_engine.face_bbox_from_landmarks(
+            landmarks, width, height, extra_margin=10
+        )
+        self.assertGreaterEqual(legacy[3], bbox[3])
 
     def test_paste_back_preserves_unmasked_pixels(self):
         height, width = 240, 200
@@ -197,6 +201,95 @@ class MaskBlendTests(unittest.TestCase):
         hit = musetalk_engine.get_cached_face(f"k{musetalk_engine.FACE_CACHE_MAX + 2}")
         self.assertIsNotNone(hit)
         self.assertEqual(hit["i"], musetalk_engine.FACE_CACHE_MAX + 2)
+
+
+def _full_body_portrait_landmarks() -> np.ndarray:
+    """468-point stand-in for a 480x640 full-body portrait with a ~90px face."""
+    pts = np.zeros((468, 2), dtype=np.float32)
+    cx = 240.0
+    top, bot = 80.0, 170.0
+    left, right = 195.0, 285.0
+    pts[:] = (cx, 125.0)
+    pts[0] = (left, top)
+    pts[2] = (right, bot)
+    pts[10] = (cx, top)
+    pts[1] = (cx, 128.0)  # nose tip
+    pts[152] = (cx, bot)  # chin
+    jaw = musetalk_engine.LOWER_FACE_JAW
+    for n, idx in enumerate(jaw):
+        t = n / (len(jaw) - 1)
+        ang = np.pi * (1.0 - t)
+        pts[idx] = (cx + 45.0 * np.cos(ang), 120.0 + 50.0 * np.sin(ang))
+    pts[152] = (cx, bot)
+    pts[234] = (left, 120.0)
+    pts[454] = (right, 120.0)
+    return pts
+
+
+class FullBodyMaskRegressionTests(unittest.TestCase):
+    def test_full_body_90px_face_keeps_mouth_solid_and_eyes_clear(self):
+        height, width = 640, 480
+        landmarks = _full_body_portrait_landmarks()
+        self.assertAlmostEqual(float(landmarks[:, 1].min()), 80.0)
+        self.assertAlmostEqual(float(landmarks[:, 1].max()), 170.0)
+        self.assertAlmostEqual(float(landmarks[1, 1]), 128.0)
+        bbox = musetalk_engine.face_bbox_from_landmarks(landmarks, width, height)
+        mask = musetalk_engine.build_lower_face_mask(landmarks, height, width, bbox=bbox)
+        # Upper lip y=140 through chin-side mouth y=155 must stay fully opaque.
+        mouth = mask[140:155, 220:260]
+        self.assertGreaterEqual(float(mouth.min()), 0.99)
+        self.assertTrue(np.all(mask[110, :] == 0.0))
+        self.assertTrue(np.all(mask[:129, :] == 0.0))
+        x1, y1, x2, y2 = bbox
+        outside = np.ones((height, width), dtype=bool)
+        outside[y1:y2, x1:x2] = False
+        self.assertTrue(np.all(mask[outside] == 0.0))
+        # Face-relative kernel is ~7px on a 90px face, never the old 51px frame blur.
+        row = mask[146]
+        nonzero = np.where(row > 0.0)[0]
+        solid = np.where(row >= 0.99)[0]
+        self.assertGreater(len(nonzero), 0)
+        self.assertGreater(len(solid), 0)
+        left_feather = int(solid[0] - nonzero[0])
+        right_feather = int(nonzero[-1] - solid[-1])
+        self.assertLessEqual(left_feather, 16)
+        self.assertLessEqual(right_feather, 16)
+        self.assertLess(left_feather, 25)
+        chin_col = mask[:, 240]
+        chin_nz = np.where(chin_col > 0.0)[0]
+        chin_solid = np.where(chin_col >= 0.99)[0]
+        self.assertLessEqual(int(chin_nz[-1] - chin_solid[-1]), 16)
+
+    def test_tensor_roi_blend_matches_cpu_blend_and_preserves_outside_bbox(self):
+        import torch
+
+        height, width = 640, 480
+        orig = np.zeros((height, width, 3), dtype=np.uint8)
+        orig[:] = (12, 34, 56)
+        orig[100:120, 220:260] = (200, 10, 10)
+        landmarks = _full_body_portrait_landmarks()
+        bbox = musetalk_engine.face_bbox_from_landmarks(landmarks, width, height)
+        mask = musetalk_engine.build_lower_face_mask(landmarks, height, width, bbox=bbox)
+        decoded = np.full((256, 256, 3), 90, dtype=np.uint8)
+        cpu = musetalk_engine.blend_decoded_face(orig, decoded, bbox, mask)
+
+        x1, y1, x2, y2 = bbox
+        decoded_t = torch.from_numpy(decoded).permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
+        orig_roi, alpha = musetalk_engine.cache_face_blend_tensors(
+            orig, mask, bbox, device=torch.device("cpu")
+        )
+        roi = musetalk_engine.blend_decoded_faces_tensor(
+            decoded_t, orig_roi, alpha, (y2 - y1, x2 - x1)
+        )[0].cpu().numpy()
+        tensor_out = orig.copy()
+        tensor_out[y1:y2, x1:x2] = roi
+        untouched = mask <= 0.0
+        np.testing.assert_array_equal(tensor_out[untouched], orig[untouched])
+        outside = np.ones((height, width), dtype=bool)
+        outside[y1:y2, x1:x2] = False
+        np.testing.assert_array_equal(tensor_out[outside], orig[outside])
+        np.testing.assert_array_equal(cpu[outside], orig[outside])
+        np.testing.assert_allclose(tensor_out.astype(np.int16), cpu.astype(np.int16), atol=1)
 
 
 class HandlerDispatchTests(unittest.TestCase):
@@ -296,6 +389,58 @@ class HandlerDispatchTests(unittest.TestCase):
         self.assertEqual(payload["telemetry"]["unet_ms"], 3)
         self.assertEqual(payload["telemetry"]["batch_size"], 16)
         self.assertTrue(payload["mp4_b64"])
+        self.assertEqual(payload["video_base64"], payload["mp4_b64"])
+        self.assertEqual(payload["video_bytes"], len(b"fake-mp4"))
+
+    def test_batch_skips_video_base64_when_return_video_base64_false(self):
+        png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf"
+            b"\xc0\x00\x00\x00\x03\x00\x01\x00\x05\xfe\xd4\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        import base64
+
+        def fake_load(backend=None):
+            self.handler._MUSETALK["engine"] = object()
+            self.handler._MUSETALK["ready"] = True
+            self.handler._MUSETALK["load_ms"] = 5
+            self.handler._MUSETALK["weights_source"] = "cache"
+
+        def fake_run(face, audio, out, inp=None):
+            Path(out).write_bytes(b"fake-mp4-bytes")
+            return {
+                "setup_ms": 1,
+                "audio_ms": 2,
+                "unet_ms": 3,
+                "vae_decode_ms": 4,
+                "blend_ms": 5,
+                "writer_ms": 6,
+                "mux_ms": 7,
+                "face_cache_hit": True,
+                "frames_generated": 8,
+                "batch_size": 16,
+                "encoder": "ultrafast",
+            }
+
+        with mock.patch.object(self.handler, "load_backend", side_effect=fake_load), mock.patch.object(
+            self.handler, "run_musetalk_batch", side_effect=fake_run
+        ):
+            payload = list(
+                self.handler.handler(
+                    {
+                        "input": {
+                            "mode": "batch",
+                            "backend": "musetalk",
+                            "return_video_base64": False,
+                            "image_b64": base64.b64encode(png).decode("ascii"),
+                            "audio_b64": base64.b64encode(b"RIFF....WAVEfmt ").decode("ascii"),
+                        }
+                    }
+                )
+            )[0]
+        self.assertEqual(payload["video_bytes"], len(b"fake-mp4-bytes"))
+        self.assertNotIn("video_base64", payload)
+        self.assertEqual(payload["mp4_b64"], "")
 
     def test_batch_default_still_uses_ditto(self):
         png = (
