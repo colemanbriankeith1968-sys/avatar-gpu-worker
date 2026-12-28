@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Literal, Optional
 
 DITTO_MARKERS = (
     "ditto_cfg/v0.4_hubert_cfg_trt_online.pkl",
@@ -165,3 +167,164 @@ def ensure_musetalk() -> tuple[Path, str, int]:
     if not _has_musetalk(dest):
         raise FileNotFoundError(f"Downloaded MuseTalk repos but checkpoint markers missing under {dest}")
     return dest, "download", int((time.perf_counter() - t0) * 1000)
+
+
+VALID_LIKENESS_MODES = ("default", "lower_face", "full_tuned")
+DittoLikenessMode = Literal["default", "lower_face", "full_tuned"]
+
+
+def _as_optional_str(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value)
+    return text if text != "" else None
+
+
+def _as_float(value: Any, default: float) -> float:
+    if value is None or value == "":
+        return default
+    return float(value)
+
+
+@dataclass
+class JobInput:
+    """Validated serverless job input.
+
+    `source_image_base64` stays optional when `source_video_base64` is provided.
+    Existing worker keys (`image_b64`, `image_url`, `face_id`, `encoder`,
+    `backend`, `mode`, `sampling_timesteps`, `return_video_base64`) remain valid.
+    """
+
+    mode: str = "batch"
+    source_image_base64: Optional[str] = None
+    source_video_base64: Optional[str] = None
+    image_b64: Optional[str] = None
+    image_url: Optional[str] = None
+    face_id: Optional[str] = None
+    audio_b64: Optional[str] = None
+    audio_url: Optional[str] = None
+    engine: Optional[str] = None
+    backend: Optional[str] = None
+    sampling_timesteps: Optional[int] = None
+    encoder: Optional[str] = None
+    encoder_preset: Optional[str] = None
+    return_video_base64: Optional[bool] = None
+    ditto_likeness_mode: DittoLikenessMode = "default"
+    ditto_mask_y_start: float = 0.51
+    ditto_mask_y_end: float = 0.59
+    ditto_pose_scale: float = 0.20
+    ditto_exp_scale: float = 0.90
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def resolved_image_base64(self) -> Optional[str]:
+        return self.source_image_base64 or self.image_b64
+
+    def has_source_media(self) -> bool:
+        return bool(
+            self.resolved_image_base64()
+            or self.source_video_base64
+            or self.image_url
+            or self.face_id
+        )
+
+    def apply_to(self, inp: dict[str, Any]) -> dict[str, Any]:
+        """Return a handler dict with aliases filled and validated likeness fields."""
+        out = dict(inp)
+        image_b64 = self.resolved_image_base64()
+        if image_b64 and not out.get("image_b64"):
+            out["image_b64"] = image_b64
+        if image_b64 and not out.get("source_image_base64"):
+            out["source_image_base64"] = image_b64
+        if self.source_video_base64:
+            out["source_video_base64"] = self.source_video_base64
+        if self.engine and not out.get("backend"):
+            out["backend"] = self.engine
+        if self.encoder_preset and not out.get("encoder"):
+            out["encoder"] = self.encoder_preset
+        out["ditto_likeness_mode"] = self.ditto_likeness_mode
+        out["ditto_mask_y_start"] = self.ditto_mask_y_start
+        out["ditto_mask_y_end"] = self.ditto_mask_y_end
+        out["ditto_pose_scale"] = self.ditto_pose_scale
+        out["ditto_exp_scale"] = self.ditto_exp_scale
+        return out
+
+    @classmethod
+    def from_mapping(cls, data: dict[str, Any] | None, *, require_source: bool = True) -> "JobInput":
+        raw = dict(data or {})
+        mode = str(raw.get("mode") or "batch").strip().lower() or "batch"
+        source_image = _as_optional_str(raw.get("source_image_base64"))
+        image_b64 = _as_optional_str(raw.get("image_b64"))
+        source_video = _as_optional_str(raw.get("source_video_base64"))
+        likeness = str(raw.get("ditto_likeness_mode") or "default").strip().lower() or "default"
+        if likeness not in VALID_LIKENESS_MODES:
+            raise ValueError(
+                "ditto_likeness_mode must be 'default', 'lower_face', or 'full_tuned'; "
+                f"got {raw.get('ditto_likeness_mode')!r}"
+            )
+
+        y_start = _as_float(raw.get("ditto_mask_y_start"), 0.51)
+        y_end = _as_float(raw.get("ditto_mask_y_end"), 0.59)
+        pose_scale = _as_float(raw.get("ditto_pose_scale"), 0.20)
+        exp_scale = _as_float(raw.get("ditto_exp_scale"), 0.90)
+        if not (0.0 <= y_start <= 1.0 and 0.0 <= y_end <= 1.0):
+            raise ValueError("ditto_mask_y_start and ditto_mask_y_end must be in 0..1")
+        if y_end <= y_start:
+            raise ValueError("ditto_mask_y_end must be greater than ditto_mask_y_start")
+
+        sampling = raw.get("sampling_timesteps")
+        sampling_timesteps = None if sampling is None or sampling == "" else int(sampling)
+        return_video = raw.get("return_video_base64")
+        if return_video is not None:
+            return_video = bool(return_video)
+
+        job = cls(
+            mode=mode,
+            source_image_base64=source_image or image_b64,
+            source_video_base64=source_video,
+            image_b64=image_b64 or source_image,
+            image_url=_as_optional_str(raw.get("image_url")),
+            face_id=_as_optional_str(raw.get("face_id")),
+            audio_b64=_as_optional_str(raw.get("audio_b64")),
+            audio_url=_as_optional_str(raw.get("audio_url")),
+            engine=_as_optional_str(raw.get("engine")),
+            backend=_as_optional_str(raw.get("backend")),
+            sampling_timesteps=sampling_timesteps,
+            encoder=_as_optional_str(raw.get("encoder")),
+            encoder_preset=_as_optional_str(raw.get("encoder_preset")),
+            return_video_base64=return_video,
+            ditto_likeness_mode=likeness,  # type: ignore[arg-type]
+            ditto_mask_y_start=y_start,
+            ditto_mask_y_end=y_end,
+            ditto_pose_scale=pose_scale,
+            ditto_exp_scale=exp_scale,
+            extra={k: v for k, v in raw.items() if k not in _JOB_INPUT_KEYS},
+        )
+        if require_source and mode in ("batch", "live") and not job.has_source_media():
+            raise ValueError(
+                "Provide at least one of source_image_base64 or source_video_base64 "
+                "(image_b64, image_url, or a cached face_id are also accepted)"
+            )
+        return job
+
+
+_JOB_INPUT_KEYS = {
+    "mode",
+    "source_image_base64",
+    "source_video_base64",
+    "image_b64",
+    "image_url",
+    "face_id",
+    "audio_b64",
+    "audio_url",
+    "engine",
+    "backend",
+    "sampling_timesteps",
+    "encoder",
+    "encoder_preset",
+    "return_video_base64",
+    "ditto_likeness_mode",
+    "ditto_mask_y_start",
+    "ditto_mask_y_end",
+    "ditto_pose_scale",
+    "ditto_exp_scale",
+}
