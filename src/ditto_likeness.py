@@ -4,10 +4,16 @@ Modes:
   default     restore Ditto's original perimeter mask and setup kwargs
   lower_face  paste only the generated mouth/jaw onto the source crop
   full_tuned  keep the full generated face with reduced pose / expression scale
+
+Lip neutralization:
+  When a looping source video already contains talking-mouth motion, Ditto's
+  MotionStitch._mix_s_d_info adds that source `exp` onto the audio driving
+  expression. Replacing only the 6 lip keypoints on the *driving mix source*
+  keeps warp_f3d's kp_source equal to the true per-frame geometry of f_s.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 
@@ -16,6 +22,11 @@ DEFAULT_MASK_Y_END = 0.59
 DEFAULT_POSE_SCALE = 0.20
 DEFAULT_EXP_SCALE = 0.90
 VALID_LIKENESS_MODES = ("default", "lower_face", "full_tuned")
+
+# Matches antgroup/ditto-talkinghead MotionStitch ctrl_vad / _fix_exp lip indices.
+DITTO_LIP_KEYPOINT_INDICES = (6, 12, 14, 17, 19, 20)
+DITTO_NUM_KEYPOINTS = 21
+DITTO_EXP_DIM = DITTO_NUM_KEYPOINTS * 3
 
 
 def ditto_perimeter_mask(size: int = 512, ratio_w: float = 0.9, ratio_h: float = 0.9) -> np.ndarray:
@@ -193,3 +204,153 @@ def apply_putback_mask(
     elif default_mask is not None:
         putback.mask_ori_float = np.ascontiguousarray(np.array(default_mask, dtype=np.float32, copy=True))
     return default_mask
+
+
+def _as_exp_array(exp: Any) -> np.ndarray:
+    arr = np.asarray(exp)
+    if arr.size != DITTO_EXP_DIM:
+        raise ValueError(
+            f"Ditto exp must contain {DITTO_EXP_DIM} values (21 keypoints x 3); "
+            f"got shape {getattr(arr, 'shape', None)}"
+        )
+    return arr
+
+
+def exp_as_keypoints(exp: Any) -> np.ndarray:
+    """Return exp as (21, 3) without changing the caller's array."""
+    return _as_exp_array(exp).reshape(DITTO_NUM_KEYPOINTS, 3)
+
+
+def copy_exp_with_shape(exp: Any) -> np.ndarray:
+    arr = _as_exp_array(exp)
+    return np.array(arr, copy=True, dtype=arr.dtype).reshape(arr.shape)
+
+
+def replace_lip_keypoints(exp: Any, neutral_exp: Any) -> np.ndarray:
+    """Copy `exp` and overwrite only DITTO_LIP_KEYPOINT_INDICES from `neutral_exp`.
+
+    Accepts flattened `(..., 63)` and keypoint `(..., 21, 3)` layouts and
+    returns a fresh array with the same shape and dtype as `exp`.
+    """
+    src = _as_exp_array(exp)
+    neu = exp_as_keypoints(neutral_exp)
+    out = np.array(src, copy=True, dtype=src.dtype)
+    kps = out.reshape(-1, DITTO_NUM_KEYPOINTS, 3)
+    lip = list(DITTO_LIP_KEYPOINT_INDICES)
+    kps[:, lip, :] = neu[lip, :].astype(src.dtype, copy=False)
+    return out.reshape(src.shape)
+
+
+def lip_closedness_score(exp: Any) -> tuple[float, float]:
+    """Smaller is more closed: vertical variance of lip keypoints, then |y| norm."""
+    lips = exp_as_keypoints(exp)[list(DITTO_LIP_KEYPOINT_INDICES)]
+    y = lips[:, 1].astype(np.float64, copy=False)
+    return float(np.var(y)), float(np.linalg.norm(y))
+
+
+def select_neutral_lip_exp(x_s_info_lst: list[dict[str, Any]]) -> np.ndarray:
+    """Pick the source frame whose lip keypoints look most closed."""
+    if not x_s_info_lst:
+        raise ValueError("x_s_info_lst is empty; cannot select a neutral mouth frame")
+    best_exp = None
+    best_score = None
+    for info in x_s_info_lst:
+        exp = info.get("exp")
+        if exp is None:
+            continue
+        score = lip_closedness_score(exp)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_exp = exp
+    if best_exp is None:
+        raise ValueError("x_s_info_lst has no exp arrays to select a neutral mouth")
+    return copy_exp_with_shape(best_exp)
+
+
+def neutralize_x_s_info_lips(
+    x_s_info: dict[str, Any],
+    neutral_exp: Any,
+) -> dict[str, Any]:
+    """Shallow-copy one frame dict and replace only its lip keypoints in `exp`."""
+    copied = dict(x_s_info)
+    if "exp" not in copied:
+        raise ValueError("x_s_info is missing exp")
+    copied["exp"] = replace_lip_keypoints(copied["exp"], neutral_exp)
+    return copied
+
+
+def neutralize_source_info_lips(
+    source_info: dict[str, Any],
+    neutral_exp: Optional[np.ndarray] = None,
+) -> dict[str, Any]:
+    """Return a copy of source_info whose x_s_info_lst lip keypoints are neutralized.
+
+    Never mutates the cached source_info, its frame dicts, or its exp arrays.
+    When `neutral_exp` is omitted, the most-closed-mouth frame in
+    `x_s_info_lst` is used as the constant lip reference.
+
+    Pipeline note: do **not** feed this neutralized dict to warp_f3d as
+    kp_source. Video `f_s_lst` is per-frame, and MotionStitch builds
+    `x_s = transform_keypoint(x_s_info)` from the true source exp. Use
+    `x_s_info_for_driving_mix` inside `_mix_s_d_info` instead.
+    """
+    if not isinstance(source_info, dict):
+        raise TypeError("source_info must be a dict")
+    frames = source_info.get("x_s_info_lst")
+    if not isinstance(frames, list):
+        raise ValueError("source_info is missing x_s_info_lst")
+    if neutral_exp is None:
+        neutral_exp = select_neutral_lip_exp(frames)
+    out = dict(source_info)
+    out["x_s_info_lst"] = [neutralize_x_s_info_lips(frame, neutral_exp) for frame in frames]
+    return out
+
+
+def x_s_info_for_driving_mix(
+    x_s_info: dict[str, Any],
+    neutral_exp: Any,
+) -> dict[str, Any]:
+    """Copy of one source frame with only lip exp replaced, for driving mix.
+
+    MotionStitch.__call__ uses the same x_s_info for:
+      1. _mix_s_d_info / _fix_exp  -> target x_d_info
+      2. transform_keypoint        -> kp_source x_s for warp_f3d
+    Callers must pass this copy only into the mix, and keep the original
+    x_s_info for kp_source so f_s stays aligned with the true mouth geometry.
+    """
+    return neutralize_x_s_info_lips(x_s_info, neutral_exp)
+
+
+def driving_target_exp_with_neutral_lips(
+    x_s_exp: Any,
+    audio_exp: Any,
+    d0_exp: Any,
+    neutral_exp: Any,
+    *,
+    relative_d: bool = True,
+) -> np.ndarray:
+    """Reproduce Ditto video mix+fix_exp for tests: audio lips, source non-lips.
+
+    Video default `use_d_keys=("exp",)` and `drive_eye=False`:
+      mixed = x_s.exp + (audio.exp - d0.exp)     # relative_d
+      lips taken from mixed, non-lips restored from the true source exp
+    Neutralizing lips on the mix source yields:
+      target lips     = neutral_lips + (audio_lips - d0_lips)
+      target non-lips = true source non-lips
+    """
+    true_exp = copy_exp_with_shape(x_s_exp)
+    mix_src = replace_lip_keypoints(true_exp, neutral_exp)
+    audio = _as_exp_array(audio_exp).reshape(true_exp.shape)
+    if relative_d:
+        d0 = _as_exp_array(d0_exp).reshape(true_exp.shape)
+        mixed = mix_src + (audio.astype(mix_src.dtype, copy=False) - d0.astype(mix_src.dtype, copy=False))
+    else:
+        mixed = np.array(audio, copy=True, dtype=mix_src.dtype).reshape(mix_src.shape)
+    target = np.array(mixed, copy=True, dtype=true_exp.dtype)
+    true_kps = true_exp.reshape(-1, DITTO_NUM_KEYPOINTS, 3)
+    tgt_kps = target.reshape(-1, DITTO_NUM_KEYPOINTS, 3)
+    lip = set(DITTO_LIP_KEYPOINT_INDICES)
+    for idx in range(DITTO_NUM_KEYPOINTS):
+        if idx not in lip:
+            tgt_kps[:, idx, :] = true_kps[:, idx, :]
+    return target.reshape(true_exp.shape)

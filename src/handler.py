@@ -49,9 +49,12 @@ if _SRC_DIR not in sys.path:
 import models as model_store
 from ditto_likeness import (
     apply_putback_mask,
+    copy_exp_with_shape,
     likeness_mode,
     likeness_setup_kwargs,
+    select_neutral_lip_exp,
     snapshot_default_mask,
+    x_s_info_for_driving_mix,
 )
 from models import JobInput
 
@@ -76,6 +79,9 @@ _FACE_CACHE: dict[str, dict] = {}
 _SOURCE_INFO_CACHE: OrderedDict[tuple, dict] = OrderedDict()
 _SOURCE_INFO_CACHE_MAX = 16
 _JOB_FACE_CACHE_HIT = False
+_JOB_NEUTRALIZE_SOURCE_LIPS = False
+_JOB_NEUTRAL_EXP: np.ndarray | None = None
+_NEUTRAL_LIP_MIX_HOOKED = False
 _DEFAULT_CHUNKSIZE = (3, 5, 2)
 _SETUP_OPTIONAL_KEYS = ("overlap_v2", "max_size", "crop_scale", "emo", "fade_in", "fade_out")
 _VALID_ENCODERS = ("ultrafast", "nvenc", "jpeg_only", "imageio")
@@ -542,17 +548,127 @@ def _wrap_avatar_registrar(sdk) -> None:
             if cached is not None:
                 _SOURCE_INFO_CACHE.move_to_end(key)
                 _JOB_FACE_CACHE_HIT = True
-                return _copy_source_info(cached)
+                result = _copy_source_info(cached)
+                _maybe_select_neutral_exp_from_source(result)
+                return result
         _JOB_FACE_CACHE_HIT = False
         result = original(*args, **kwargs)
         if key is not None and isinstance(result, dict):
             _SOURCE_INFO_CACHE[key] = _copy_source_info(result)
             _SOURCE_INFO_CACHE.move_to_end(key)
             _bound_source_info_cache()
+        _maybe_select_neutral_exp_from_source(result)
         return result
 
     cached_registrar._source_info_cached = True  # type: ignore[attr-defined]
     sdk.avatar_registrar = cached_registrar
+
+
+def _reset_neutral_lip_job_state() -> None:
+    global _JOB_NEUTRALIZE_SOURCE_LIPS, _JOB_NEUTRAL_EXP
+    _JOB_NEUTRALIZE_SOURCE_LIPS = False
+    _JOB_NEUTRAL_EXP = None
+
+
+def _maybe_select_neutral_exp_from_source(source_info) -> None:
+    """Fill the constant closed-mouth lip reference from the true source frames.
+
+    Leaves source_info untouched so kp_source still matches per-frame f_s.
+    """
+    global _JOB_NEUTRAL_EXP
+    if not _JOB_NEUTRALIZE_SOURCE_LIPS or _JOB_NEUTRAL_EXP is not None:
+        return
+    if not isinstance(source_info, dict):
+        return
+    frames = source_info.get("x_s_info_lst")
+    if not isinstance(frames, list) or not frames:
+        return
+    _JOB_NEUTRAL_EXP = select_neutral_lip_exp(frames)
+
+
+def _install_neutral_lip_mix_hook() -> None:
+    """Patch MotionStitch._mix_s_d_info so driving lips ignore source mouth motion.
+
+    warp_f3d still receives kp_source from the original x_s_info via
+    transform_keypoint, which is required because f_s_lst is per-frame.
+    """
+    global _NEUTRAL_LIP_MIX_HOOKED
+    if _NEUTRAL_LIP_MIX_HOOKED:
+        return
+    try:
+        import core.atomic_components.motion_stitch as motion_stitch_mod
+    except Exception as exc:
+        print(f"neutral lip mix hook skipped: {exc}", flush=True)
+        return
+    original_mix = getattr(motion_stitch_mod, "_mix_s_d_info", None)
+    if original_mix is None or getattr(original_mix, "_neutral_lip_mix_hook", False):
+        _NEUTRAL_LIP_MIX_HOOKED = True
+        return
+
+    def hooked_mix(x_s_info, x_d_info, use_d_keys=("exp", "pitch", "yaw", "roll", "t"), d0=None):
+        if _JOB_NEUTRALIZE_SOURCE_LIPS and _JOB_NEUTRAL_EXP is not None:
+            x_s_info = x_s_info_for_driving_mix(x_s_info, _JOB_NEUTRAL_EXP)
+        return original_mix(x_s_info, x_d_info, use_d_keys, d0)
+
+    hooked_mix._neutral_lip_mix_hook = True  # type: ignore[attr-defined]
+    motion_stitch_mod._mix_s_d_info = hooked_mix
+    _NEUTRAL_LIP_MIX_HOOKED = True
+
+
+def _crop_kwargs_for_registrar(inp: dict | None = None) -> dict:
+    inp = inp or {}
+    kwargs = {
+        "crop_scale": 2.3,
+        "crop_vx_ratio": 0,
+        "crop_vy_ratio": -0.125,
+        "crop_flag_do_rot": True,
+    }
+    if inp.get("crop_scale") is not None:
+        try:
+            kwargs["crop_scale"] = float(inp.get("crop_scale"))
+        except (TypeError, ValueError):
+            pass
+    return kwargs
+
+
+def _neutral_exp_from_portrait(sdk, image_b64: str, inp: dict | None = None) -> np.ndarray:
+    raw = image_b64
+    if isinstance(raw, str) and "," in raw and raw.strip().startswith("data:"):
+        raw = raw.split(",", 1)[1]
+    data = base64.b64decode(raw)
+    suffix = ".jpg" if data[:3] == b"\xff\xd8\xff" else ".png"
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / f"neutral_mouth{suffix}"
+        path.write_bytes(data)
+        registrar = getattr(sdk, "avatar_registrar", None)
+        if registrar is None or not callable(registrar):
+            raise RuntimeError("Ditto avatar_registrar is unavailable for neutral mouth extraction")
+        info = registrar(
+            str(path),
+            max_dim=int((inp or {}).get("max_size") or 1920),
+            n_frames=1,
+            **_crop_kwargs_for_registrar(inp),
+        )
+    frames = (info or {}).get("x_s_info_lst") or []
+    if not frames or "exp" not in frames[0]:
+        raise RuntimeError("neutral_mouth_image_base64 did not yield Ditto lip keypoints")
+    return copy_exp_with_shape(frames[0]["exp"])
+
+
+def _configure_neutral_lips(sdk, inp: dict | None = None) -> bool:
+    """Set per-job lip-neutralization state. False restores the warm worker."""
+    global _JOB_NEUTRALIZE_SOURCE_LIPS, _JOB_NEUTRAL_EXP
+    inp = inp or {}
+    _reset_neutral_lip_job_state()
+    enabled = bool(inp.get("neutralize_source_lips"))
+    if not enabled:
+        return False
+    _JOB_NEUTRALIZE_SOURCE_LIPS = True
+    portrait = inp.get("neutral_mouth_image_base64")
+    if portrait:
+        # Portrait extraction must not pick the source video's closed frame.
+        _JOB_NEUTRAL_EXP = _neutral_exp_from_portrait(sdk, str(portrait), inp)
+    return True
 
 
 def _resolve_backend(inp: dict | None = None) -> str:
@@ -587,6 +703,10 @@ def _load_ditto() -> None:
             _wrap_avatar_registrar(sdk)
         except Exception as exc:
             print(f"avatar_registrar cache wrap skipped: {exc}", flush=True)
+        try:
+            _install_neutral_lip_mix_hook()
+        except Exception as exc:
+            print(f"neutral lip mix hook skipped: {exc}", flush=True)
         try:
             _wrap_sdk_pipeline(sdk)
         except Exception as exc:
@@ -823,8 +943,13 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     encoder = _encoder(inp)
     _reset_pipeline_ms()
 
+    neutralize_lips = _configure_neutral_lips(sdk, inp)
     t_setup = time.perf_counter()
-    sdk.setup(str(face), str(out), **setup_kwargs)
+    try:
+        sdk.setup(str(face), str(out), **setup_kwargs)
+    except Exception:
+        _reset_neutral_lip_job_state()
+        raise
     setup_ms = int((time.perf_counter() - t_setup) * 1000)
 
     if encoder != "imageio":
@@ -855,7 +980,10 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     run_ms = int((time.perf_counter() - t_run) * 1000)
 
     t_close = time.perf_counter()
-    sdk.close()
+    try:
+        sdk.close()
+    finally:
+        _reset_neutral_lip_job_state()
     close_ms = int((time.perf_counter() - t_close) * 1000)
 
     writer = _unwrap_timing(getattr(sdk, "writer", None))
@@ -888,6 +1016,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         "frames_generated": frames_generated,
         "ditto_likeness_mode": mode,
         "source_kind": "video" if _source_is_video(face) else "image",
+        "neutralize_source_lips": bool(neutralize_lips),
     }
 
 
@@ -977,6 +1106,12 @@ def handle_batch(inp: dict) -> dict:
             payload["frames_generated"] = int((stages or {}).get("frames_generated") or 0)
         if backend == "ditto":
             payload["ditto_likeness_mode"] = (stages or {}).get("ditto_likeness_mode") or likeness_mode(inp)
+            payload["neutralize_source_lips"] = bool(
+                (stages or {}).get("neutralize_source_lips")
+                if stages and "neutralize_source_lips" in stages
+                else inp.get("neutralize_source_lips")
+            )
+            tel["neutralize_source_lips"] = payload["neutralize_source_lips"]
         return payload
 
 
@@ -1039,8 +1174,13 @@ def handle_live(inp: dict):
         setup_kwargs = _setup_kwargs(inp)
         _JOB_FACE_CACHE_HIT = False
         _reset_pipeline_ms()
+        neutralize_lips = _configure_neutral_lips(sdk, inp)
         t_setup = time.perf_counter()
-        sdk.setup(str(face), str(out), **setup_kwargs)
+        try:
+            sdk.setup(str(face), str(out), **setup_kwargs)
+        except Exception:
+            _reset_neutral_lip_job_state()
+            raise
         setup_ms = int((time.perf_counter() - t_setup) * 1000)
         _FACE_CACHE.setdefault(face_id, {"path": str(face)})
         _FACE_CACHE[face_id]["setup_ms"] = setup_ms
@@ -1085,11 +1225,14 @@ def handle_live(inp: dict):
                         "cached_face": face_id in _FACE_CACHE,
                         "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
                         "ditto_likeness_mode": likeness_mode(inp),
+                        "neutralize_source_lips": bool(neutralize_lips),
                     }
         try:
             sdk.close()
         except Exception:
             pass
+        finally:
+            _reset_neutral_lip_job_state()
         yield {
             "mode": "live",
             "face_id": face_id,
@@ -1099,9 +1242,11 @@ def handle_live(inp: dict):
             "setup_ms": setup_ms,
             "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
             "ditto_likeness_mode": likeness_mode(inp),
+            "neutralize_source_lips": bool(neutralize_lips),
             "telemetry": {
                 **telemetry(int((time.perf_counter() - t_live) * 1000), 0.0),
                 "ditto_likeness_mode": likeness_mode(inp),
+                "neutralize_source_lips": bool(neutralize_lips),
             },
         }
 
