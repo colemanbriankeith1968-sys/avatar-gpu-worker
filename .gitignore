@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+bench/results/
+*.mp4
+*.wav
+.env

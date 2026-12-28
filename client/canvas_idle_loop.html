@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Canvas idle loop — no-flash harness</title>
+  <style>
+    body { margin: 0; background: #111; color: #eee; font: 14px/1.4 system-ui, sans-serif; }
+    main { display: flex; gap: 16px; padding: 16px; flex-wrap: wrap; }
+    canvas { width: 360px; height: 480px; background: #000; }
+    video { display: none; }
+    button, input { font: inherit; }
+    #log { white-space: pre-wrap; max-width: 420px; }
+    .ok { color: #7dffa3; }
+    .bad { color: #ff8d8d; }
+  </style>
+</head>
+<body>
+  <main>
+    <canvas id="stage" width="480" height="640"></canvas>
+    <!-- Two hidden copies. The canvas is the only visible surface, and it never seeks. -->
+    <video id="idleA" muted playsinline preload="auto"></video>
+    <video id="idleB" muted playsinline preload="auto"></video>
+    <video id="talk" muted playsinline preload="auto"></video>
+    <div>
+      <p>Single-canvas idle loop. Hidden videos decode; the visible canvas never seeks.</p>
+      <label>Idle loop <input id="idleFile" type="file" accept="video/*" /></label><br />
+      <label>Talking clip <input id="talkFile" type="file" accept="video/*" /></label><br />
+      <p>
+        <button id="start">Start idle</button>
+        <button id="speak">Simulate speak</button>
+        <button id="cold">Simulate cold start &gt; 1.5s</button>
+      </p>
+      <div id="log">Load an idle loop to begin.</div>
+    </div>
+  </main>
+  <script src="canvas_idle_loop.js"></script>
+</body>
+</html>

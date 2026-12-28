@@ -1,1 +1,108 @@
 # avatar-gpu-worker
+
+Milestone 2 scaffold for Brian Coleman's Commercial Avatar Platform.
+One RunPod Serverless container serves batch MP4 generation and live chunked audio-to-frame.
+
+Primary model: **Ditto** (Apache-2.0, [antgroup/ditto-talkinghead](https://github.com/antgroup/ditto-talkinghead)).
+Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk`. MuseTalk code is MIT; its README says commercial use of the weights needs HDTF confirmation.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `Dockerfile` | CUDA 12.1, Python 3.10, PyTorch, Ditto, optional MuseTalk |
+| `src/handler.py` | Serverless entrypoint: `batch`, `live`, `health` |
+| `src/models.py` | Weights from `/runpod-volume/models`, else download on cold start |
+| `bench/run_benchmark.py` | Cold/warm latency, scale-to-zero, cost/min. Read-only unless `--endpoint-id` |
+| `client/canvas_idle_loop.html` | Single-canvas no-flash idle loop harness |
+| `client/canvas_idle_loop.js` | Double-buffered `requestVideoFrameCallback` loop + luma flash detector |
+
+## Modes
+
+```json
+{ "input": { "mode": "health" } }
+```
+
+```json
+{
+  "input": {
+    "mode": "batch",
+    "face_id": "liora-navy-suit",
+    "image_b64": "<png>",
+    "audio_b64": "<wav>"
+  }
+}
+```
+
+Batch returns `mp4_b64` plus telemetry: `load_ms`, `infer_ms`, `audio_sec`, `rtf`, `gpu_name`.
+`image_url` / `audio_url` are accepted instead of base64. A previously seen `face_id` can omit the image.
+
+```json
+{
+  "input": {
+    "mode": "live",
+    "face_id": "liora-navy-suit",
+    "audio_chunks": ["<wav chunk base64>"]
+  }
+}
+```
+
+Live yields JPEG frames. RunPod streams generator yields from `/stream`. Face setup is cached per `face_id` on the worker.
+
+## Weights
+
+1. `/runpod-volume/models/ditto` if a network volume is attached.
+2. `/models/ditto` if already downloaded on this worker.
+3. Hugging Face `digital-avatar/ditto-talkinghead` when `ALLOW_MODEL_DOWNLOAD=1` (default). Download during handler start is billed.
+
+## Build path
+
+This repository is on GitHub at `colemanbriankeith1968-sys/avatar-gpu-worker`. RunPod Serverless can build a worker from GitHub: it clones the repo, builds the Dockerfile, and stores the image in Runpod's registry. See [Deploy workers from GitHub](https://docs.runpod.io/serverless/workers/github-integration).
+
+1. In the Runpod console, connect GitHub and grant access to this repository.
+2. Create a Serverless endpoint, import this GitHub repo, and select branch `main` after merge (or this PR branch for a preview build).
+3. Dockerfile path: `Dockerfile` (repository root).
+4. After merge, create a GitHub release to trigger a rebuild of an existing GitHub-backed endpoint.
+
+Weights are not baked into the image. Attach a network volume at `/runpod-volume` with models under `/runpod-volume/models`, or allow cold-start download with `ALLOW_MODEL_DOWNLOAD=1`.
+
+## Endpoint settings (when deploying)
+
+- `workersMin` / active workers: **0** (scale to zero)
+- max workers: 1 for the prototype
+- idle timeout: 5 s
+- Two endpoints, benchmarked separately:
+  - L4 device id `NVIDIA L4`, serverless pool **`AMPERE_24`**, **$0.75/hr**
+  - A40 device id `NVIDIA A40`, serverless pool **`AMPERE_48`**, **$1.22/hr**
+- Serverless selects by pool. `AMPERE_24` can also place RTX A5000 or RTX 3090. `AMPERE_48` can also place RTX A6000. Record `gpu_name` from telemetry.
+
+## Benchmark
+
+```bash
+# Read-only account, endpoint, and GPU snapshot. Creates nothing.
+python3 bench/run_benchmark.py
+
+# Only after an endpoint already exists:
+python3 bench/run_benchmark.py --endpoint-id ENDPOINT --gpu A40 \
+  --image /path/to/navy_suit.png --audio /path/to/clip.wav --warm-runs 5
+```
+
+The harness reads `RUNPOD_API_KEY` from the environment and never prints it.
+
+## Client idle loop
+
+Open `client/canvas_idle_loop.html`, choose the Navy Suit idle loop, and optionally a talking clip.
+
+- The visible surface is one canvas. Two hidden videos decode the idle clip.
+- The standby video is rewound while hidden, then drawing switches to it, so the visible canvas never seeks.
+- Speak crossfades to the talking clip over 100 ms (target 80–120 ms).
+- If the talking clip is not ready within 1.5 s, the idle loop continues.
+- The luma detector counts sudden full-frame jumps near a wrap.
+
+## Local syntax check
+
+```bash
+python3 -m py_compile src/handler.py src/models.py bench/run_benchmark.py
+node --check client/canvas_idle_loop.js
+bash -n scripts/fetch_models.sh
+```
