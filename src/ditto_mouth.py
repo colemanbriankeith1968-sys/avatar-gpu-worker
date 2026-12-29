@@ -488,7 +488,6 @@ class MouthJobState:
         self.lips_presmoothed = False
         self.lip_step_max_before = 0.0
         self.lip_step_max_after = 0.0
-        self.stitch_ready = True
 
     def update_weights(self, weights: np.ndarray) -> None:
         self.weights = np.asarray(weights, dtype=np.float32).reshape(-1)
@@ -714,6 +713,78 @@ def live_smooth_hold_frames(radius: int) -> int:
     return max(1, int(radius)) * 2
 
 
+def prepare_driving_frame(stitch, x_s_info, x_d_info, ctrl_kwargs) -> dict[str, Any]:
+    """Run MotionStitch through mouth controls, stopping before keypoint transform.
+
+    Matches `__call__` order: d0 capture, mix, exp fix-up, VAD, ctrl_motion,
+    fade, gaze, then the existing mouth controls. Does not increment `idx`.
+    """
+    import copy
+
+    import core.atomic_components.motion_stitch as ms
+
+    kwargs = stitch._merge_kwargs(stitch.overall_ctrl_info, dict(ctrl_kwargs or {}))
+    if stitch.scale_ratio is None:
+        stitch.scale_b = x_s_info["scale"].item()
+        stitch.scale_ratio = stitch.scale_a / stitch.scale_b
+        stitch._set_scale_ratio(stitch.scale_ratio)
+    if stitch.relative_d and stitch.d0 is None:
+        stitch.d0 = copy.deepcopy(x_d_info)
+    x_d_info = ms._mix_s_d_info(x_s_info, x_d_info, stitch.use_d_keys, stitch.d0)
+    delta_eye = 0
+    if stitch.drive_eye and stitch.delta_eye_arr is not None:
+        delta_eye = stitch.delta_eye_arr[
+            stitch.delta_eye_idx_list[stitch.idx % len(stitch.delta_eye_idx_list)]
+        ][None]
+    x_d_info = ms._fix_exp_for_x_d_info_v2(
+        x_d_info, x_s_info, delta_eye, stitch.fix_exp_a1, stitch.fix_exp_a2, stitch.fix_exp_a3
+    )
+    if kwargs.get("vad_alpha", 1) < 1:
+        x_d_info = ms.ctrl_vad(x_d_info, x_s_info, kwargs.get("vad_alpha", 1))
+    x_d_info = ms.ctrl_motion(x_d_info, **kwargs)
+    if stitch.fade_type == "d0" and stitch.fade_dst is None:
+        stitch.fade_dst = copy.deepcopy(x_d_info)
+    if "fade_alpha" in kwargs and stitch.fade_type in ["d0", "s"]:
+        fade_alpha = kwargs["fade_alpha"]
+        fade_keys = kwargs.get("fade_out_keys", stitch.fade_out_keys)
+        if stitch.fade_type == "d0":
+            fade_dst = stitch.fade_dst
+        elif stitch.fade_dst is not None:
+            fade_dst = stitch.fade_dst
+        else:
+            fade_dst = copy.deepcopy(x_s_info)
+            if stitch.is_image_flag:
+                stitch.fade_dst = fade_dst
+        x_d_info = ms.fade(x_d_info, fade_dst, fade_alpha, fade_keys)
+    if stitch.drive_eye:
+        if stitch.pose_s is None:
+            yaw_s = ms.bin66_to_degree(x_s_info["yaw"]).item()
+            pitch_s = ms.bin66_to_degree(x_s_info["pitch"]).item()
+            stitch.pose_s = [yaw_s, pitch_s]
+        x_d_info = ms._fix_gaze(stitch.pose_s, x_d_info)
+    if JOB.enabled and JOB.closed_exp is not None:
+        JOB.apply_to_driving_info(x_d_info, int(stitch.idx))
+    # Blink index and mouth frame use idx before this increment, same as __call__.
+    stitch.idx += 1
+    return x_d_info
+
+
+def finish_driving_frame(stitch, x_s_info, x_d_info):
+    """Transform and stitch after lips have been smoothed. idx already advanced in prepare."""
+    import core.atomic_components.motion_stitch as ms
+
+    if stitch.x_s is not None:
+        x_s = stitch.x_s
+    else:
+        x_s = ms.transform_keypoint(x_s_info)
+        if stitch.is_image_flag:
+            stitch.x_s = x_s
+    x_d = ms.transform_keypoint(x_d_info)
+    if stitch.flag_stitching:
+        x_d = stitch.stitch_net(x_s, x_d)
+    return x_s, x_d
+
+
 def install_lip_smooth_hook(sdk_cls) -> None:
     """Buffer driving frames before stitch so lip smoothing can look ahead."""
     global _STITCH_HOOKED
@@ -722,20 +793,11 @@ def install_lip_smooth_hook(sdk_cls) -> None:
         return
     original = sdk_cls._motion_stitch_worker
 
-    def _emit(self, item) -> None:
+    def _prepare(self, item):
         frame_idx, x_d_info, ctrl_kwargs = item
         x_s_info = self.source_info["x_s_info_lst"][frame_idx]
-        x_s, x_d = self.motion_stitch(x_s_info, x_d_info, **ctrl_kwargs)
-        self.warp_f3d_queue.put([frame_idx, x_s, x_d])
-
-    def _prepare(item, gen_idx: int):
-        frame_idx, x_d_info, ctrl_kwargs = item
-        info = dict(x_d_info)
-        if "exp" in info:
-            info["exp"] = copy_exp_with_shape(info["exp"])
-        if JOB.enabled and JOB.closed_exp is not None:
-            JOB.apply_to_driving_info(info, gen_idx)
-        return [frame_idx, info, ctrl_kwargs]
+        info = prepare_driving_frame(self.motion_stitch, x_s_info, x_d_info, ctrl_kwargs)
+        return [frame_idx, info, ctrl_kwargs, x_s_info]
 
     def hooked(self):
         # setup() starts this thread before the job configures mouth keys.
@@ -760,14 +822,11 @@ def install_lip_smooth_hook(sdk_cls) -> None:
         emitted = 0
         after: list[np.ndarray] = []
         JOB.lips_presmoothed = True
-        gen_idx = 0
 
         def _accept(item) -> None:
-            nonlocal gen_idx
-            prepared = _prepare(item, gen_idx)
+            prepared = _prepare(self, item)
             pending.append(prepared)
             raw_exps.append(copy_exp_with_shape(prepared[1]["exp"]))
-            gen_idx += 1
 
         def _release(flush: bool) -> None:
             nonlocal emitted
@@ -784,7 +843,8 @@ def install_lip_smooth_hook(sdk_cls) -> None:
                 item = pending[emitted]
                 item[1]["exp"] = smoothed[local]
                 after.append(copy_exp_with_shape(smoothed[local]))
-                _emit(self, item)
+                x_s, x_d = finish_driving_frame(self.motion_stitch, item[3], item[1])
+                self.warp_f3d_queue.put([item[0], x_s, x_d])
                 emitted += 1
 
         try:
@@ -805,7 +865,8 @@ def install_lip_smooth_hook(sdk_cls) -> None:
                 smoothed = smooth_lip_sequence(raw_exps, strength=strength, radius=radius)
                 for item, exp in zip(pending, smoothed):
                     item[1]["exp"] = exp
-                    _emit(self, item)
+                    x_s, x_d = finish_driving_frame(self.motion_stitch, item[3], item[1])
+                    self.warp_f3d_queue.put([item[0], x_s, x_d])
                 JOB.lip_step_max_after = lip_step_max(smoothed)
             else:
                 _release(True)

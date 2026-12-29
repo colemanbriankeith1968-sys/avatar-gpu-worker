@@ -9,8 +9,11 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
+TESTS = ROOT / "tests"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
 
 from ditto_likeness import DITTO_LIP_KEYPOINT_INDICES  # noqa: E402
 from ditto_mouth import (  # noqa: E402
@@ -55,6 +58,33 @@ def _tone(n_frames: int, amp: float = 0.2) -> np.ndarray:
 
 def _silence(n_frames: int) -> np.ndarray:
     return np.zeros(n_frames * HOP, dtype=np.float32)
+
+
+def _frame_info(exp: np.ndarray, *, yaw: float = 0.0, pitch: float = 0.0) -> dict:
+    return {
+        "kp": np.zeros((1, 63), dtype=np.float32),
+        "exp": np.asarray(exp, dtype=np.float32).reshape(1, 63),
+        "pitch": np.array([pitch], dtype=np.float32),
+        "yaw": np.array([yaw], dtype=np.float32),
+        "roll": np.array([0.0], dtype=np.float32),
+        "t": np.zeros((1, 3), dtype=np.float32),
+        "scale": np.array([[1.0]], dtype=np.float32),
+    }
+
+
+def _install_faithful_motion_stitch():
+    import types
+
+    import faithful_motion_stitch as fms
+
+    core = sys.modules.get("core") or types.ModuleType("core")
+    atomic = sys.modules.get("core.atomic_components") or types.ModuleType("core.atomic_components")
+    sys.modules["core"] = core
+    sys.modules["core.atomic_components"] = atomic
+    sys.modules["core.atomic_components.motion_stitch"] = fms
+    core.atomic_components = atomic
+    atomic.motion_stitch = fms
+    return fms
 
 
 class DefaultsUnchangedTests(unittest.TestCase):
@@ -467,27 +497,50 @@ class LipSmoothWorkerTests(unittest.TestCase):
         sdk.stop_event = threading.Event()
         sdk.motion_stitch_queue = queue.Queue()
         sdk.warp_f3d_queue = queue.Queue()
-        sdk.source_info = {"x_s_info_lst": [{"id": i} for i in range(4)]}
         seen = []
+        if smooth:
+            fms = _install_faithful_motion_stitch()
+            sdk.source_info = {"x_s_info_lst": [_frame_info(_lip_frame(0.04 + 0.01 * i)) for i in range(4)]}
 
-        def stitch(x_s_info, x_d_info, **ctrl):
-            seen.append((x_s_info["id"], int(x_d_info["exp"].reshape(-1)[0]), dict(ctrl)))
-            return x_s_info, x_d_info
+            def net(x_s, x_d):
+                seen.append((len(seen), int(np.asarray(x_d).reshape(-1)[0]), {}))
+                return x_d
 
-        sdk.motion_stitch = stitch
+            stitch = fms.MotionStitch({"net": net})
+            stitch.setup(
+                relative_d=True,
+                drive_eye=False,
+                is_image_flag=False,
+                flag_stitching=True,
+                use_d_keys={"exp": 1.0},
+            )
+            sdk.motion_stitch = stitch
+        else:
+            sdk.source_info = {"x_s_info_lst": [{"id": i} for i in range(4)]}
+
+            def stitch(x_s_info, x_d_info, **ctrl):
+                seen.append((x_s_info["id"], int(x_d_info["exp"].reshape(-1)[0]), dict(ctrl)))
+                return x_s_info, x_d_info
+
+            sdk.motion_stitch = stitch
         ditto_mouth.JOB.reset()
         ditto_mouth.JOB.smooth_mode = "batch"
         if smooth:
             settings = parse_mouth_settings({"ditto_lip_smooth": 0.8, "ditto_lip_smooth_lookahead": 2})
             ditto_mouth.JOB.configure(settings, None, np.zeros(4, dtype=np.float32), None)
+            ditto_mouth.JOB.stitch_ready = True
         else:
             ditto_mouth.JOB.settings = parse_mouth_settings({})
             ditto_mouth.JOB.smooth_enabled = False
             ditto_mouth.JOB.stitch_ready = True
         for i in range(4):
-            exp = np.zeros((1, 63), dtype=np.float32)
-            exp.reshape(-1)[0] = i + 1
-            sdk.motion_stitch_queue.put([i, {"exp": exp}, {"fid": i}])
+            if smooth:
+                info = _frame_info(_lip_frame(0.05 + 0.01 * i))
+                sdk.motion_stitch_queue.put([i, info, {"fid": i}])
+            else:
+                exp = np.zeros((1, 63), dtype=np.float32)
+                exp.reshape(-1)[0] = i + 1
+                sdk.motion_stitch_queue.put([i, {"exp": exp}, {"fid": i}])
         sdk.motion_stitch_queue.put(None)
         sdk._motion_stitch_worker()
         out = []
@@ -504,8 +557,11 @@ class LipSmoothWorkerTests(unittest.TestCase):
             order, seen = self._run_worker(smooth)
             self.assertEqual(order, [0, 1, 2, 3])
             self.assertEqual(len(seen), 4)
-            self.assertEqual([row[0] for row in seen], [0, 1, 2, 3])
-            self.assertEqual([row[2]["fid"] for row in seen], [0, 1, 2, 3])
+            if smooth:
+                self.assertEqual([row[0] for row in seen], [0, 1, 2, 3])
+            else:
+                self.assertEqual([row[0] for row in seen], [0, 1, 2, 3])
+                self.assertEqual([row[2]["fid"] for row in seen], [0, 1, 2, 3])
 
     def test_smoothing_off_calls_original_worker(self):
         import queue
@@ -554,17 +610,21 @@ class LipSmoothWorkerTests(unittest.TestCase):
         sdk.stop_event = threading.Event()
         sdk.motion_stitch_queue = queue.Queue()
         sdk.warp_f3d_queue = queue.Queue()
-        sdk.source_info = {"x_s_info_lst": [{"id": 0}]}
+        fms = _install_faithful_motion_stitch()
+        sdk.source_info = {"x_s_info_lst": [_frame_info(_lip_frame(0.04))]}
 
-        def stitch(*_a, **_k):
+        def net(*_a, **_k):
             raise RuntimeError("stitch failed")
 
+        stitch = fms.MotionStitch({"net": net})
+        stitch.setup(relative_d=True, drive_eye=False, is_image_flag=False, use_d_keys={"exp": 1.0})
         sdk.motion_stitch = stitch
         settings = parse_mouth_settings({"ditto_lip_smooth": 0.5})
         ditto_mouth.JOB.reset()
         ditto_mouth.JOB.configure(settings, None, np.zeros(1, dtype=np.float32), None)
         ditto_mouth.JOB.smooth_mode = "batch"
-        sdk.motion_stitch_queue.put([0, {"exp": np.zeros((1, 63), dtype=np.float32)}, {}])
+        ditto_mouth.JOB.stitch_ready = True
+        sdk.motion_stitch_queue.put([0, _frame_info(_lip_frame(0.05)), {}])
         sdk.motion_stitch_queue.put(None)
         with self.assertRaises(RuntimeError):
             sdk._motion_stitch_worker()
@@ -593,7 +653,7 @@ class LivePauseRefreshTests(unittest.TestCase):
         before = ditto_mouth.JOB.lip_step_max_before
         ditto_mouth.JOB.update_weights(later)
         self.assertEqual(ditto_mouth.JOB.lip_step_max_before, before)
-        self.assertTrue(ditto_mouth.JOB.stitch_ready)
+        self.assertFalse(ditto_mouth.JOB.stitch_ready)
         weight = ditto_mouth.JOB.weight_for_frame(18)
         self.assertGreater(weight, 0.8)
         closed_now = apply_mouth_controls(driving, closed, pause_weight=weight)
@@ -611,6 +671,240 @@ class LivePauseRefreshTests(unittest.TestCase):
         finally:
             handler._STATE["lip_smooth_hook"] = previous
             handler._reset_mouth_job_state()
+
+
+class MotionStitchOrderTests(unittest.TestCase):
+    def _setup_pair(self):
+        import ditto_mouth
+        from ditto_smile import smile_delta
+
+        fms = _install_faithful_motion_stitch()
+        ditto_mouth.install_mouth_hook()
+        n = 18
+        sources = []
+        driving = []
+        for i in range(n):
+            src_open = 0.03 + 0.02 * ((i % 5) / 4.0)
+            drv_open = 0.02 + 0.05 * ((i % 7) / 6.0)
+            sources.append(_frame_info(_lip_frame(src_open, other=0.01 * i), yaw=0.4 * i, pitch=-0.2 * i))
+            driving.append(_frame_info(_lip_frame(drv_open, other=0.02), yaw=1.5, pitch=0.8))
+        closed = _lip_frame(0.0)
+        weights = np.zeros(n, dtype=np.float32)
+        weights[8:15] = 1.0
+        settings = parse_mouth_settings(
+            {
+                "ditto_mouth_open_scale": 0.9,
+                "ditto_pause_close": 1.0,
+                "ditto_lip_smooth": 0.6,
+                "ditto_lip_smooth_lookahead": 3,
+            }
+        )
+        use_d = {"exp": 1.35, "pitch": 0.55, "yaw": 0.55, "roll": 0.55, "t": 0.0}
+        smile = smile_delta(0.10)
+
+        def make():
+            stitch = fms.MotionStitch({"net": lambda x_s, x_d: x_d})
+            stitch.setup(
+                relative_d=True,
+                drive_eye=False,
+                is_image_flag=False,
+                flag_stitching=True,
+                use_d_keys=dict(use_d),
+            )
+            return stitch
+
+        return ditto_mouth, sources, driving, closed, weights, settings, smile, make
+
+    def _run_main(self, ditto_mouth, sources, driving, closed, weights, settings, smile, stitch):
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.configure(settings, closed, weights, "test")
+        ditto_mouth.JOB.lips_presmoothed = False
+        out = []
+        for i, (src, drv) in enumerate(zip(sources, driving)):
+            drv_copy = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in drv.items()}
+            src_copy = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in src.items()}
+            _x_s, x_d = stitch(src_copy, drv_copy, delta_exp=smile.copy())
+            out.append(np.asarray(x_d).copy())
+        return out, stitch.d0
+
+    def _run_smooth(self, ditto_mouth, sources, driving, closed, weights, settings, smile, stitch, strength):
+        settings = dict(settings)
+        settings["ditto_lip_smooth"] = strength
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.configure(settings, closed, weights, "test")
+        ditto_mouth.JOB.lips_presmoothed = True
+        prepared = []
+        for src, drv in zip(sources, driving):
+            drv_copy = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in drv.items()}
+            src_copy = {k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v) for k, v in src.items()}
+            prepared.append(
+                ditto_mouth.prepare_driving_frame(stitch, src_copy, drv_copy, {"delta_exp": smile.copy()})
+            )
+        smoothed = smooth_lip_sequence(
+            [item["exp"] for item in prepared],
+            strength=strength,
+            radius=3,
+        )
+        out = []
+        exps = []
+        for src, info, exp in zip(sources, prepared, smoothed):
+            info["exp"] = exp
+            exps.append(np.asarray(exp).copy())
+            _x_s, x_d = ditto_mouth.finish_driving_frame(stitch, src, info)
+            out.append(np.asarray(x_d).copy())
+        ditto_mouth.JOB.lips_presmoothed = False
+        return out, stitch.d0, exps, prepared
+
+    def test_near_zero_strength_matches_main_keypoints(self):
+        ditto_mouth, sources, driving, closed, weights, settings, smile, make = self._setup_pair()
+        main_kp, main_d0 = self._run_main(
+            ditto_mouth, sources, driving, closed, weights, settings, smile, make()
+        )
+        smooth_kp, smooth_d0, _exps, _prepared = self._run_smooth(
+            ditto_mouth, sources, driving, closed, weights, settings, smile, make(), 1e-6
+        )
+        self.assertEqual(len(main_kp), len(smooth_kp))
+        for a, b in zip(main_kp, smooth_kp):
+            np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5)
+        for key in ("exp", "pitch", "yaw", "roll", "t"):
+            np.testing.assert_allclose(main_d0[key], smooth_d0[key], atol=0, rtol=0)
+        ditto_mouth.JOB.reset()
+
+    def test_long_pause_lands_on_closed_pose(self):
+        ditto_mouth, sources, driving, closed, weights, settings, smile, make = self._setup_pair()
+        _kp, _d0, exps, _prepared = self._run_smooth(
+            ditto_mouth, sources, driving, closed, weights, settings, smile, make(), 0.6
+        )
+        closed_lips = np.asarray(closed).reshape(21, 3)[list(DITTO_LIP_KEYPOINT_INDICES)]
+        # Frames 10..12 sit inside the pause, away from the eased edges.
+        for idx in (10, 11, 12):
+            lips = np.asarray(exps[idx]).reshape(21, 3)[list(DITTO_LIP_KEYPOINT_INDICES)]
+            np.testing.assert_allclose(lips, closed_lips, atol=1e-5)
+        ditto_mouth.JOB.reset()
+
+    def test_non_lip_and_pose_match_main_at_strength(self):
+        import faithful_motion_stitch as fms
+
+        ditto_mouth, sources, driving, closed, weights, settings, smile, make = self._setup_pair()
+        main_pose = []
+        smooth_pose = []
+        hooked_transform = fms.transform_keypoint
+
+        def record(bucket):
+            def wrapped(kp_info):
+                bucket.append(
+                    {
+                        "pitch": np.array(kp_info["pitch"], copy=True),
+                        "yaw": np.array(kp_info["yaw"], copy=True),
+                        "roll": np.array(kp_info["roll"], copy=True),
+                        "exp": np.array(kp_info["exp"], copy=True),
+                    }
+                )
+                return hooked_transform(kp_info)
+
+            return wrapped
+
+        fms.transform_keypoint = record(main_pose)
+        try:
+            main_kp, main_d0 = self._run_main(
+                ditto_mouth, sources, driving, closed, weights, settings, smile, make()
+            )
+        finally:
+            fms.transform_keypoint = hooked_transform
+        fms.transform_keypoint = record(smooth_pose)
+        try:
+            smooth_kp, smooth_d0, _exps, _prepared = self._run_smooth(
+                ditto_mouth, sources, driving, closed, weights, settings, smile, make(), 0.6
+            )
+        finally:
+            fms.transform_keypoint = hooked_transform
+
+        # transform is called for source and driving; keep the driving calls.
+        main_drv = main_pose[1::2]
+        smooth_drv = smooth_pose[1::2]
+        self.assertEqual(len(main_drv), len(sources))
+        self.assertEqual(len(smooth_drv), len(sources))
+        for a, b in zip(main_drv, smooth_drv):
+            for key in ("pitch", "yaw", "roll"):
+                np.testing.assert_allclose(a[key], b[key], atol=0, rtol=0)
+            np.testing.assert_allclose(
+                np.asarray(a["exp"]).reshape(21, 3)[list(NON_LIP)],
+                np.asarray(b["exp"]).reshape(21, 3)[list(NON_LIP)],
+                atol=0,
+                rtol=0,
+            )
+        for key in ("exp", "pitch", "yaw", "roll"):
+            np.testing.assert_allclose(main_d0[key], smooth_d0[key], atol=0, rtol=0)
+        for a, b in zip(main_kp, smooth_kp):
+            np.testing.assert_allclose(
+                np.asarray(a).reshape(21, 3)[list(NON_LIP)],
+                np.asarray(b).reshape(21, 3)[list(NON_LIP)],
+                atol=1e-5,
+            )
+        ditto_mouth.JOB.reset()
+
+
+class LiveModeReleaseTests(unittest.TestCase):
+    def test_live_mode_is_visible_before_worker_release(self):
+        import inspect
+        import queue
+        import threading
+        import time
+
+        import ditto_mouth
+        import handler
+
+        source = inspect.getsource(handler.handle_live)
+        configured = source[source.find("_configure_mouth_controls") :]
+        mode_at = configured.find('MOUTH_JOB.smooth_mode = "live"')
+        ready_at = configured.find("MOUTH_JOB.stitch_ready = True")
+        self.assertGreater(mode_at, 0)
+        self.assertGreater(ready_at, mode_at)
+
+        fms = _install_faithful_motion_stitch()
+
+        class FakeSDK:
+            def _motion_stitch_worker(self):
+                return None
+
+        ditto_mouth._STITCH_HOOKED = False
+        FakeSDK._lip_smooth_hooked = False
+        ditto_mouth.install_lip_smooth_hook(FakeSDK)
+        sdk = FakeSDK()
+        sdk.stop_event = threading.Event()
+        sdk.motion_stitch_queue = queue.Queue()
+        sdk.warp_f3d_queue = queue.Queue()
+        sdk.source_info = {"x_s_info_lst": [_frame_info(_lip_frame(0.04)) for _ in range(8)]}
+        stitch = fms.MotionStitch({"net": lambda x_s, x_d: x_d})
+        stitch.setup(relative_d=True, drive_eye=False, is_image_flag=False, use_d_keys={"exp": 1.0})
+        sdk.motion_stitch = stitch
+        settings = parse_mouth_settings({"ditto_lip_smooth": 0.6, "ditto_lip_smooth_lookahead": 2})
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.configure(settings, None, np.zeros(8, dtype=np.float32), None)
+        self.assertEqual(ditto_mouth.JOB.smooth_mode, "batch")
+        self.assertFalse(ditto_mouth.JOB.stitch_ready)
+        for i in range(6):
+            sdk.motion_stitch_queue.put([i, _frame_info(_lip_frame(0.03 + 0.01 * i)), {}])
+        thread = threading.Thread(target=sdk._motion_stitch_worker)
+        thread.start()
+        time.sleep(0.05)
+        self.assertTrue(sdk.warp_f3d_queue.empty())
+        ditto_mouth.JOB.smooth_mode = "live"
+        ditto_mouth.JOB.stitch_ready = True
+        deadline = time.time() + 2.0
+        got = None
+        while time.time() < deadline:
+            try:
+                got = sdk.warp_f3d_queue.get(timeout=0.05)
+                break
+            except queue.Empty:
+                continue
+        sdk.stop_event.set()
+        sdk.motion_stitch_queue.put(None)
+        thread.join(timeout=2)
+        ditto_mouth.JOB.reset()
+        self.assertIsNotNone(got)
+        self.assertEqual(got[0], 0)
 
 
 if __name__ == "__main__":

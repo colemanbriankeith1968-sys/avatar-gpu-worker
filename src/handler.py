@@ -692,10 +692,8 @@ def _configure_mouth_controls(sdk, inp: dict | None, wav: np.ndarray, n_frames: 
         raise RuntimeError("ditto_lip_smooth was requested but the lip smooth hook is not installed")
     _reset_mouth_job_state()
     if not settings["any_key_set"]:
-        MOUTH_JOB.stitch_ready = True
         return None
     if not settings["requested"]:
-        MOUTH_JOB.stitch_ready = True
         return mouth_metrics(settings, None, None)
     closed = None
     closed_source = None
@@ -1057,6 +1055,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         MOUTH_JOB.smooth_mode = "batch"
         MOUTH_JOB.stitch_ready = True
     except Exception:
+        MOUTH_JOB.smooth_mode = "batch"
         MOUTH_JOB.stitch_ready = True
         _reset_mouth_job_state()
         raise
