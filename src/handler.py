@@ -52,6 +52,7 @@ from ditto_mouth import (
     closed_exp_from_source_frames,
     install_mouth_hook,
     install_lip_smooth_hook,
+    lip_smooth_requested,
     lip_smooth_stats,
     mouth_metrics,
     mouth_pose_requested,
@@ -79,6 +80,7 @@ _STATE = {
     "load_ms": None,
     "weights_source": None,
     "runtime": None,
+    "lip_smooth_hook": False,
     "gpu_name": None,
     "error": None,
     "sdk": None,
@@ -686,10 +688,14 @@ def _configure_mouth_controls(sdk, inp: dict | None, wav: np.ndarray, n_frames: 
     """Arm per-frame lip edits. Returns metrics when any mouth key was supplied."""
     inp = inp or {}
     settings = parse_mouth_settings(inp)
+    if lip_smooth_requested(settings) and not _STATE.get("lip_smooth_hook"):
+        raise RuntimeError("ditto_lip_smooth was requested but the lip smooth hook is not installed")
     _reset_mouth_job_state()
     if not settings["any_key_set"]:
+        MOUTH_JOB.stitch_ready = True
         return None
     if not settings["requested"]:
+        MOUTH_JOB.stitch_ready = True
         return mouth_metrics(settings, None, None)
     closed = None
     closed_source = None
@@ -768,8 +774,10 @@ def _load_ditto() -> None:
 
         try:
             install_lip_smooth_hook(StreamSDK)
+            _STATE["lip_smooth_hook"] = True
         except Exception as exc:
-            print(f"lip smooth hook skipped: {exc}", flush=True)
+            _STATE["lip_smooth_hook"] = False
+            print(f"lip smooth hook failed: {exc}", flush=True)
         sdk = StreamSDK(str(cfg), str(data_root))
         try:
             _wrap_avatar_registrar(sdk)
@@ -1047,7 +1055,9 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     try:
         mouth_info = _configure_mouth_controls(sdk, inp, wav, num_f)
         MOUTH_JOB.smooth_mode = "batch"
+        MOUTH_JOB.stitch_ready = True
     except Exception:
+        MOUTH_JOB.stitch_ready = True
         _reset_mouth_job_state()
         raise
     if smile_ctrl is not None:
@@ -1304,6 +1314,17 @@ def handle_live(inp: dict):
             if idx == 0 or mouth_info is None:
                 mouth_info = _configure_mouth_controls(sdk, inp, live_wav, live_frames)
                 MOUTH_JOB.smooth_mode = "live"
+                MOUTH_JOB.stitch_ready = True
+            elif MOUTH_JOB.settings is not None:
+                weights = pause_close_weights(
+                    live_wav,
+                    live_frames,
+                    strength=float(MOUTH_JOB.settings["ditto_pause_close"]),
+                    attack_ms=float(MOUTH_JOB.settings["ditto_pause_attack_ms"]),
+                    release_ms=float(MOUTH_JOB.settings["ditto_pause_release_ms"]),
+                    min_pause_ms=float(MOUTH_JOB.settings["ditto_pause_min_ms"]),
+                )
+                MOUTH_JOB.update_weights(weights)
             if idx == 0:
                 wav = np.concatenate([np.zeros((chunksize[0] * 640,), dtype=np.float32), wav], 0)
             split_len = int(sum(chunksize) * 0.04 * 16000) + 80

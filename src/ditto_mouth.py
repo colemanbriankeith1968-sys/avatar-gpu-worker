@@ -469,6 +469,7 @@ class MouthJobState:
         self.lips_presmoothed = False
         self.lip_step_max_before = 0.0
         self.lip_step_max_after = 0.0
+        self.stitch_ready = False
 
     def configure(
         self,
@@ -487,6 +488,10 @@ class MouthJobState:
         self.lips_presmoothed = False
         self.lip_step_max_before = 0.0
         self.lip_step_max_after = 0.0
+        self.stitch_ready = True
+
+    def update_weights(self, weights: np.ndarray) -> None:
+        self.weights = np.asarray(weights, dtype=np.float32).reshape(-1)
 
     def weight_for_frame(self, frame_idx: int) -> float:
         if self.weights is None or self.weights.size == 0:
@@ -680,16 +685,17 @@ def smooth_lip_sequence_chunked(
     produced = 0
     for start in range(0, len(exps), max(1, int(chunk))):
         held.extend(exps[start:start + max(1, int(chunk))])
-        ready = len(held) - radius
+        hold = live_smooth_hold_frames(radius)
+        ready = len(held) - hold
         while produced < ready:
-            window = held[max(0, produced - radius):produced + radius + 1]
-            local = produced - max(0, produced - radius)
+            window = held[max(0, produced - hold):produced + hold + 1]
+            local = produced - max(0, produced - hold)
             smoothed = smooth_lip_sequence(window, strength=strength, radius=radius)
             emitted.append(smoothed[local])
             produced += 1
     while produced < len(held):
-        window = held[max(0, produced - radius):]
-        local = produced - max(0, produced - radius)
+        window = held[max(0, produced - hold):]
+        local = produced - max(0, produced - hold)
         smoothed = smooth_lip_sequence(window, strength=strength, radius=radius)
         emitted.append(smoothed[local])
         produced += 1
@@ -697,6 +703,15 @@ def smooth_lip_sequence_chunked(
 
 
 _STITCH_HOOKED = False
+
+
+def live_smooth_hold_frames(radius: int) -> int:
+    """Future frames needed so a live window matches the full-clip smoother.
+
+    A frame depends on closure pins up to `radius` away, and each pin is
+    detected from its own `radius` window, so the hold is `2 * radius`.
+    """
+    return max(1, int(radius)) * 2
 
 
 def install_lip_smooth_hook(sdk_cls) -> None:
@@ -724,56 +739,57 @@ def install_lip_smooth_hook(sdk_cls) -> None:
 
     def hooked(self):
         # setup() starts this thread before the job configures mouth keys.
-        # Decide once the first driving frame arrives, after that configure.
-        import queue as queue_mod
+        # Wait until that configure finishes, then leave the queue untouched
+        # when smoothing is off so the SDK worker runs unchanged.
+        import time
 
-        first = None
-        while first is None and not self.stop_event.is_set():
-            try:
-                first = self.motion_stitch_queue.get(timeout=1)
-            except queue_mod.Empty:
-                continue
-        if first is None:
-            self.warp_f3d_queue.put(None)
+        while not JOB.stitch_ready and not self.stop_event.is_set():
+            time.sleep(0.001)
+        if not JOB.stitch_ready:
             return
         if not JOB.smooth_enabled or JOB.settings is None:
-            _emit_plain(self, first)
-            return original_rest(self)
-        self.motion_stitch_queue.put(first)
-        return smooth_loop(self)
-
-    def _emit_plain(self, item) -> None:
-        frame_idx, x_d_info, ctrl_kwargs = item
-        x_s_info = self.source_info["x_s_info_lst"][frame_idx]
-        x_s, x_d = self.motion_stitch(x_s_info, x_d_info, **ctrl_kwargs)
-        self.warp_f3d_queue.put([frame_idx, x_s, x_d])
-
-    def original_rest(self):
+            return original(self)
         import queue as queue_mod
 
-        while not self.stop_event.is_set():
-            try:
-                item = self.motion_stitch_queue.get(timeout=1)
-            except queue_mod.Empty:
-                continue
-            if item is None:
-                self.warp_f3d_queue.put(None)
-                break
-            _emit_plain(self, item)
-
-    def smooth_loop(self):
         strength = float(JOB.settings.get(LIP_SMOOTH_KEY) or 0.0)
         radius = int(JOB.settings.get(LIP_SMOOTH_LOOKAHEAD_KEY) or DEFAULT_LIP_SMOOTH_LOOKAHEAD)
+        hold = live_smooth_hold_frames(radius)
         batch_full = JOB.smooth_mode != "live"
         pending: list = []
         raw_exps: list[np.ndarray] = []
-        gen_idx = 0
+        emitted = 0
+        after: list[np.ndarray] = []
         JOB.lips_presmoothed = True
-        JOB._smooth_emitted = 0
-        JOB._smooth_after = []
-        import queue as queue_mod
+        gen_idx = 0
+
+        def _accept(item) -> None:
+            nonlocal gen_idx
+            prepared = _prepare(item, gen_idx)
+            pending.append(prepared)
+            raw_exps.append(copy_exp_with_shape(prepared[1]["exp"]))
+            gen_idx += 1
+
+        def _release(flush: bool) -> None:
+            nonlocal emitted
+            while emitted < len(pending):
+                if not flush and len(raw_exps) - emitted <= hold:
+                    break
+                start = max(0, emitted - radius)
+                end = len(raw_exps) if flush else min(len(raw_exps), emitted + hold + 1)
+                # Use every frame the full-clip smoother would consult for this index.
+                start = max(0, emitted - hold)
+                window = raw_exps[start:end]
+                local = emitted - start
+                smoothed = smooth_lip_sequence(window, strength=strength, radius=radius)
+                item = pending[emitted]
+                item[1]["exp"] = smoothed[local]
+                after.append(copy_exp_with_shape(smoothed[local]))
+                _emit(self, item)
+                emitted += 1
 
         try:
+            if not batch_full:
+                _release(False)
             while not self.stop_event.is_set():
                 try:
                     item = self.motion_stitch_queue.get(timeout=1)
@@ -781,12 +797,9 @@ def install_lip_smooth_hook(sdk_cls) -> None:
                     continue
                 if item is None:
                     break
-                prepared = _prepare(item, gen_idx)
-                pending.append(prepared)
-                raw_exps.append(copy_exp_with_shape(prepared[1]["exp"]))
-                gen_idx += 1
-                if not batch_full and len(pending) > radius:
-                    _release_ready(self, pending, raw_exps, strength, radius, flush=False)
+                _accept(item)
+                if not batch_full:
+                    _release(False)
             JOB.lip_step_max_before = lip_step_max(raw_exps)
             if batch_full:
                 smoothed = smooth_lip_sequence(raw_exps, strength=strength, radius=radius)
@@ -794,41 +807,17 @@ def install_lip_smooth_hook(sdk_cls) -> None:
                     item[1]["exp"] = exp
                     _emit(self, item)
                 JOB.lip_step_max_after = lip_step_max(smoothed)
-            elif pending:
-                _release_ready(self, pending, raw_exps, strength, radius, flush=True)
+            else:
+                _release(True)
+                JOB.lip_step_max_after = lip_step_max(after)
         finally:
             JOB.lips_presmoothed = False
         self.warp_f3d_queue.put(None)
 
-    def _release_ready(self, pending, raw_exps, strength, radius, flush: bool) -> None:
-        if not hasattr(JOB, "_smooth_emitted"):
-            JOB._smooth_emitted = 0
-            JOB._smooth_after = []
-        while pending and (flush or len(raw_exps) - JOB._smooth_emitted > radius):
-            idx = JOB._smooth_emitted
-            if flush and idx >= len(pending):
-                break
-            if not flush and idx + radius >= len(raw_exps):
-                break
-            start = max(0, idx - radius)
-            end = len(raw_exps) if flush else min(len(raw_exps), idx + radius + 1)
-            window = raw_exps[start:end]
-            local = idx - start
-            smoothed = smooth_lip_sequence(window, strength=strength, radius=radius)
-            item = pending[idx]
-            item[1]["exp"] = smoothed[local]
-            JOB._smooth_after.append(copy_exp_with_shape(smoothed[local]))
-            _emit(self, item)
-            JOB._smooth_emitted += 1
-        if flush:
-            JOB.lip_step_max_after = lip_step_max(getattr(JOB, "_smooth_after", []))
-            JOB._smooth_emitted = 0
-            JOB._smooth_after = []
-            pending.clear()
-
     hooked._lip_smooth_hook = True  # type: ignore[attr-defined]
     sdk_cls._motion_stitch_worker = hooked
     sdk_cls._lip_smooth_hooked = True
+    sdk_cls._lip_smooth_original_worker = original
     _STITCH_HOOKED = True
 
 
@@ -840,7 +829,11 @@ def lip_smooth_stats() -> dict[str, Any]:
         lookahead = int(JOB.settings.get(LIP_SMOOTH_LOOKAHEAD_KEY) or DEFAULT_LIP_SMOOTH_LOOKAHEAD)
     if JOB.smooth_enabled:
         mode = "live_lookahead" if JOB.smooth_mode == "live" else "batch_full"
-        latency = int(round(lookahead * FRAME_MS)) if JOB.smooth_mode == "live" else 0
+        latency = (
+            int(round(live_smooth_hold_frames(lookahead) * FRAME_MS))
+            if JOB.smooth_mode == "live"
+            else 0
+        )
     return {
         "lip_step_max_before": round(float(JOB.lip_step_max_before), 6),
         "lip_step_max_after": round(float(JOB.lip_step_max_after), 6),

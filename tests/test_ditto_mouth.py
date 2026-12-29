@@ -420,13 +420,197 @@ class LipSmoothTests(unittest.TestCase):
         spans = [lip_vertical_span(exp) for exp in out]
         self.assertEqual(int(np.argmax(spans)), 3)
 
-    def test_chunked_window_matches_unchunked_window(self):
-        frames = [_lip_frame(0.10), _lip_frame(0.09), _lip_frame(0.0), _lip_frame(0.08), _lip_frame(0.07), _lip_frame(0.02)]
-        full = smooth_lip_sequence_chunked(frames, strength=0.9, radius=2, chunk=len(frames))
-        chunked = smooth_lip_sequence_chunked(frames, strength=0.9, radius=2, chunk=2)
-        self.assertEqual(len(full), len(chunked))
-        for a, b in zip(full, chunked):
-            np.testing.assert_allclose(a, b, atol=1e-6)
+    def test_live_window_matches_full_clip_smooth(self):
+        frames = [
+            _lip_frame(0.10),
+            _lip_frame(0.09),
+            _lip_frame(0.08),
+            _lip_frame(0.0),
+            _lip_frame(0.07),
+            _lip_frame(0.06),
+            _lip_frame(0.02),
+            _lip_frame(0.09),
+            _lip_frame(0.0),
+            _lip_frame(0.08),
+        ]
+        full = smooth_lip_sequence(frames, strength=0.9, radius=2)
+        live = smooth_lip_sequence_chunked(frames, strength=0.9, radius=2, chunk=3)
+        self.assertEqual(len(full), len(live))
+        for a, b in zip(full, live):
+            np.testing.assert_allclose(a, b, atol=1e-5)
+
+
+class LipSmoothWorkerTests(unittest.TestCase):
+    def _run_worker(self, smooth: bool):
+        import queue
+        import threading
+        from types import SimpleNamespace
+
+        import ditto_mouth
+
+        class FakeSDK:
+            def _motion_stitch_worker(self):
+                while not self.stop_event.is_set():
+                    item = self.motion_stitch_queue.get(timeout=1)
+                    if item is None:
+                        self.warp_f3d_queue.put(None)
+                        break
+                    frame_idx, x_d_info, ctrl_kwargs = item
+                    x_s_info = self.source_info["x_s_info_lst"][frame_idx]
+                    x_s, x_d = self.motion_stitch(x_s_info, x_d_info, **ctrl_kwargs)
+                    self.warp_f3d_queue.put([frame_idx, x_s, x_d])
+
+        ditto_mouth._STITCH_HOOKED = False
+        FakeSDK._lip_smooth_hooked = False
+        ditto_mouth.install_lip_smooth_hook(FakeSDK)
+        sdk = FakeSDK()
+        sdk.stop_event = threading.Event()
+        sdk.motion_stitch_queue = queue.Queue()
+        sdk.warp_f3d_queue = queue.Queue()
+        sdk.source_info = {"x_s_info_lst": [{"id": i} for i in range(4)]}
+        seen = []
+
+        def stitch(x_s_info, x_d_info, **ctrl):
+            seen.append((x_s_info["id"], int(x_d_info["exp"].reshape(-1)[0]), dict(ctrl)))
+            return x_s_info, x_d_info
+
+        sdk.motion_stitch = stitch
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.smooth_mode = "batch"
+        if smooth:
+            settings = parse_mouth_settings({"ditto_lip_smooth": 0.8, "ditto_lip_smooth_lookahead": 2})
+            ditto_mouth.JOB.configure(settings, None, np.zeros(4, dtype=np.float32), None)
+        else:
+            ditto_mouth.JOB.settings = parse_mouth_settings({})
+            ditto_mouth.JOB.smooth_enabled = False
+            ditto_mouth.JOB.stitch_ready = True
+        for i in range(4):
+            exp = np.zeros((1, 63), dtype=np.float32)
+            exp.reshape(-1)[0] = i + 1
+            sdk.motion_stitch_queue.put([i, {"exp": exp}, {"fid": i}])
+        sdk.motion_stitch_queue.put(None)
+        sdk._motion_stitch_worker()
+        out = []
+        while True:
+            item = sdk.warp_f3d_queue.get_nowait()
+            if item is None:
+                break
+            out.append(item[0])
+        ditto_mouth.JOB.reset()
+        return out, seen
+
+    def test_hooked_worker_keeps_queued_frame_order(self):
+        for smooth in (False, True):
+            order, seen = self._run_worker(smooth)
+            self.assertEqual(order, [0, 1, 2, 3])
+            self.assertEqual(len(seen), 4)
+            self.assertEqual([row[0] for row in seen], [0, 1, 2, 3])
+            self.assertEqual([row[2]["fid"] for row in seen], [0, 1, 2, 3])
+
+    def test_smoothing_off_calls_original_worker(self):
+        import queue
+        import threading
+
+        import ditto_mouth
+
+        calls = {"n": 0}
+
+        class FakeSDK:
+            def _motion_stitch_worker(self):
+                calls["n"] += 1
+                item = self.motion_stitch_queue.get()
+                self.warp_f3d_queue.put(item)
+
+        ditto_mouth._STITCH_HOOKED = False
+        FakeSDK._lip_smooth_hooked = False
+        ditto_mouth.install_lip_smooth_hook(FakeSDK)
+        sdk = FakeSDK()
+        sdk.stop_event = threading.Event()
+        sdk.motion_stitch_queue = queue.Queue()
+        sdk.warp_f3d_queue = queue.Queue()
+        sdk.motion_stitch_queue.put("frame0")
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.stitch_ready = True
+        ditto_mouth.JOB.smooth_enabled = False
+        sdk._motion_stitch_worker()
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(sdk.warp_f3d_queue.get_nowait(), "frame0")
+        ditto_mouth.JOB.reset()
+
+    def test_smoothing_error_surfaces(self):
+        import queue
+        import threading
+
+        import ditto_mouth
+
+        class FakeSDK:
+            def _motion_stitch_worker(self):
+                return None
+
+        ditto_mouth._STITCH_HOOKED = False
+        FakeSDK._lip_smooth_hooked = False
+        ditto_mouth.install_lip_smooth_hook(FakeSDK)
+        sdk = FakeSDK()
+        sdk.stop_event = threading.Event()
+        sdk.motion_stitch_queue = queue.Queue()
+        sdk.warp_f3d_queue = queue.Queue()
+        sdk.source_info = {"x_s_info_lst": [{"id": 0}]}
+
+        def stitch(*_a, **_k):
+            raise RuntimeError("stitch failed")
+
+        sdk.motion_stitch = stitch
+        settings = parse_mouth_settings({"ditto_lip_smooth": 0.5})
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.configure(settings, None, np.zeros(1, dtype=np.float32), None)
+        ditto_mouth.JOB.smooth_mode = "batch"
+        sdk.motion_stitch_queue.put([0, {"exp": np.zeros((1, 63), dtype=np.float32)}, {}])
+        sdk.motion_stitch_queue.put(None)
+        with self.assertRaises(RuntimeError):
+            sdk._motion_stitch_worker()
+        ditto_mouth.JOB.reset()
+
+
+class LivePauseRefreshTests(unittest.TestCase):
+    def test_later_chunk_pause_still_closes_lips(self):
+        import ditto_mouth
+
+        hop = 640
+        speech = (0.2 * np.sin(2.0 * np.pi * 220.0 * np.arange(12 * hop) / 16000.0)).astype(np.float32)
+        silence = np.zeros(12 * hop, dtype=np.float32)
+        first = speech
+        both = np.concatenate([speech, silence])
+        settings = parse_mouth_settings({"ditto_pause_close": 1.0, "ditto_pause_min_ms": 120})
+        early = pause_close_weights(first, 12, strength=1.0, min_pause_ms=120)
+        self.assertEqual(float(early.max()), 0.0)
+        later = pause_close_weights(both, 24, strength=1.0, min_pause_ms=120)
+        self.assertGreater(float(later[16:22].mean()), 0.8)
+
+        closed = _lip_frame(0.0)
+        driving = _lip_frame(0.08)
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.configure(settings, closed, early, "test")
+        before = ditto_mouth.JOB.lip_step_max_before
+        ditto_mouth.JOB.update_weights(later)
+        self.assertEqual(ditto_mouth.JOB.lip_step_max_before, before)
+        self.assertTrue(ditto_mouth.JOB.stitch_ready)
+        weight = ditto_mouth.JOB.weight_for_frame(18)
+        self.assertGreater(weight, 0.8)
+        closed_now = apply_mouth_controls(driving, closed, pause_weight=weight)
+        self.assertLess(lip_vertical_span(closed_now), 0.03)
+        ditto_mouth.JOB.reset()
+
+    def test_smooth_request_fails_when_hook_missing(self):
+        import handler
+
+        previous = handler._STATE.get("lip_smooth_hook")
+        handler._STATE["lip_smooth_hook"] = False
+        try:
+            with self.assertRaises(RuntimeError):
+                handler._configure_mouth_controls(None, {"ditto_lip_smooth": 0.5}, np.zeros(1600, dtype=np.float32), 3)
+        finally:
+            handler._STATE["lip_smooth_hook"] = previous
+            handler._reset_mouth_job_state()
 
 
 if __name__ == "__main__":
