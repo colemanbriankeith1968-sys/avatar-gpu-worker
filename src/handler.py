@@ -47,6 +47,14 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 import models as model_store
+from ditto_mouth import (
+    JOB as MOUTH_JOB,
+    closed_exp_from_source_frames,
+    install_mouth_hook,
+    mouth_metrics,
+    parse_mouth_settings,
+    pause_close_weights,
+)
 from ditto_smile import build_smile_ctrl_info
 from ditto_likeness import (
     apply_putback_mask,
@@ -656,6 +664,61 @@ def _neutral_exp_from_portrait(sdk, image_b64: str, inp: dict | None = None) -> 
     return copy_exp_with_shape(frames[0]["exp"])
 
 
+def _reset_mouth_job_state() -> None:
+    MOUTH_JOB.reset()
+
+
+def _closed_mouth_image_b64(inp: dict | None, settings: dict) -> str | None:
+    inp = inp or {}
+    image = settings.get("ditto_closed_mouth_image_base64")
+    if image:
+        return str(image)
+    fallback = inp.get("neutral_mouth_image_base64")
+    if fallback:
+        return str(fallback)
+    return None
+
+
+def _configure_mouth_controls(sdk, inp: dict | None, wav: np.ndarray, n_frames: int) -> dict | None:
+    """Arm per-frame lip edits. Returns metrics when any mouth key was supplied."""
+    inp = inp or {}
+    settings = parse_mouth_settings(inp)
+    _reset_mouth_job_state()
+    if not settings["any_key_set"]:
+        return None
+    if not settings["requested"]:
+        return mouth_metrics(settings, None, None)
+    closed = None
+    closed_source = None
+    image = _closed_mouth_image_b64(inp, settings)
+    if image:
+        closed = _neutral_exp_from_portrait(sdk, image, inp)
+        closed_source = (
+            "ditto_closed_mouth_image_base64"
+            if settings.get("ditto_closed_mouth_image_base64")
+            else "neutral_mouth_image_base64"
+        )
+    else:
+        frames = ((getattr(sdk, "source_info", None) or {}).get("x_s_info_lst")) or []
+        if not frames:
+            raise RuntimeError(
+                "mouth controls need a closed-lip pose; pass ditto_closed_mouth_image_base64 "
+                "or use a source whose frames Ditto can register"
+            )
+        closed = closed_exp_from_source_frames(frames)
+        closed_source = "source_frame"
+    weights = pause_close_weights(
+        wav,
+        n_frames,
+        strength=float(settings["ditto_pause_close"]),
+        attack_ms=float(settings["ditto_pause_attack_ms"]),
+        release_ms=float(settings["ditto_pause_release_ms"]),
+        min_pause_ms=float(settings["ditto_pause_min_ms"]),
+    )
+    MOUTH_JOB.configure(settings, closed, weights, closed_source)
+    return mouth_metrics(settings, weights, closed_source)
+
+
 def _configure_neutral_lips(sdk, inp: dict | None = None) -> bool:
     """Set per-job lip-neutralization state. False restores the warm worker."""
     global _JOB_NEUTRALIZE_SOURCE_LIPS, _JOB_NEUTRAL_EXP
@@ -708,6 +771,10 @@ def _load_ditto() -> None:
             _install_neutral_lip_mix_hook()
         except Exception as exc:
             print(f"neutral lip mix hook skipped: {exc}", flush=True)
+        try:
+            install_mouth_hook()
+        except Exception as exc:
+            print(f"mouth control hook skipped: {exc}", flush=True)
         try:
             _wrap_sdk_pipeline(sdk)
         except Exception as exc:
@@ -950,6 +1017,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         sdk.setup(str(face), str(out), **setup_kwargs)
     except Exception:
         _reset_neutral_lip_job_state()
+        _reset_mouth_job_state()
         raise
     setup_ms = int((time.perf_counter() - t_setup) * 1000)
 
@@ -967,6 +1035,11 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     num_f = math.ceil(len(wav) / 16000 * 25)
     print(f"ditto batch expected frames: {num_f}", flush=True)
     smile_ctrl, smile_info = build_smile_ctrl_info(wav, num_f, inp)
+    try:
+        mouth_info = _configure_mouth_controls(sdk, inp, wav, num_f)
+    except Exception:
+        _reset_mouth_job_state()
+        raise
     if smile_ctrl is not None:
         sdk.setup_Nd(N_d=num_f, ctrl_info=smile_ctrl)
     else:
@@ -989,6 +1062,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         sdk.close()
     finally:
         _reset_neutral_lip_job_state()
+        _reset_mouth_job_state()
     close_ms = int((time.perf_counter() - t_close) * 1000)
 
     writer = _unwrap_timing(getattr(sdk, "writer", None))
@@ -1023,6 +1097,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         "source_kind": "video" if _source_is_video(face) else "image",
         "neutralize_source_lips": bool(neutralize_lips),
         **({"ditto_smile": smile_info} if smile_info else {}),
+        **({"ditto_mouth": mouth_info} if mouth_info else {}),
     }
 
 
@@ -1118,6 +1193,9 @@ def handle_batch(inp: dict) -> dict:
                 else inp.get("neutralize_source_lips")
             )
             tel["neutralize_source_lips"] = payload["neutralize_source_lips"]
+            if stages and stages.get("ditto_mouth"):
+                payload["ditto_mouth"] = stages["ditto_mouth"]
+                tel["ditto_mouth"] = stages["ditto_mouth"]
         return payload
 
 
@@ -1186,6 +1264,7 @@ def handle_live(inp: dict):
             sdk.setup(str(face), str(out), **setup_kwargs)
         except Exception:
             _reset_neutral_lip_job_state()
+            _reset_mouth_job_state()
             raise
         setup_ms = int((time.perf_counter() - t_setup) * 1000)
         _FACE_CACHE.setdefault(face_id, {"path": str(face)})
@@ -1197,11 +1276,18 @@ def handle_live(inp: dict):
         first_frame_ms = None
         t_live = time.perf_counter()
         emitted = 0
+        live_wav = np.zeros((0,), dtype=np.float32)
+        mouth_info = None
+        import math
+
         for idx, chunk_b64 in enumerate(chunks):
             raw = base64.b64decode(chunk_b64.split(",", 1)[-1])
             cpath = work / f"chunk_{idx}.wav"
             cpath.write_bytes(raw)
             wav, _ = _load_audio_16k(cpath)
+            live_wav = np.concatenate([live_wav, wav], 0)
+            live_frames = max(1, int(math.ceil(len(live_wav) / 16000 * 25)))
+            mouth_info = _configure_mouth_controls(sdk, inp, live_wav, live_frames)
             if idx == 0:
                 wav = np.concatenate([np.zeros((chunksize[0] * 640,), dtype=np.float32), wav], 0)
             split_len = int(sum(chunksize) * 0.04 * 16000) + 80
@@ -1239,7 +1325,8 @@ def handle_live(inp: dict):
             pass
         finally:
             _reset_neutral_lip_job_state()
-        yield {
+            _reset_mouth_job_state()
+        done = {
             "mode": "live",
             "face_id": face_id,
             "done": True,
@@ -1255,6 +1342,10 @@ def handle_live(inp: dict):
                 "neutralize_source_lips": bool(neutralize_lips),
             },
         }
+        if mouth_info:
+            done["ditto_mouth"] = mouth_info
+            done["telemetry"]["ditto_mouth"] = mouth_info
+        yield done
 
 
 def handler(job):

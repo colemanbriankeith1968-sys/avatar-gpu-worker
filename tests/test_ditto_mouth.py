@@ -1,0 +1,233 @@
+"""Unit tests for optional Ditto mouth-opening and pause-closure controls."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from ditto_likeness import DITTO_LIP_KEYPOINT_INDICES  # noqa: E402
+from ditto_mouth import (  # noqa: E402
+    apply_mouth_controls,
+    lip_horizontal_span,
+    lip_vertical_span,
+    parse_mouth_settings,
+    pause_close_weights,
+    speech_gate,
+)
+from models import JobInput  # noqa: E402
+
+NON_LIP = tuple(i for i in range(21) if i not in DITTO_LIP_KEYPOINT_INDICES)
+FPS = 25
+SR = 16000
+HOP = SR // FPS
+
+
+def _exp(seed: float = 0.0) -> np.ndarray:
+    base = (np.arange(63, dtype=np.float32) * np.float32(0.001) + np.float32(seed)).reshape(1, 21, 3)
+    return base
+
+
+def _set_lips(exp: np.ndarray, *, x_span: float, y_values: list[float], z: float = 0.0) -> np.ndarray:
+    out = np.array(exp, copy=True)
+    kps = out.reshape(21, 3)
+    xs = np.linspace(-x_span / 2.0, x_span / 2.0, len(DITTO_LIP_KEYPOINT_INDICES), dtype=np.float32)
+    for i, idx in enumerate(DITTO_LIP_KEYPOINT_INDICES):
+        kps[idx, 0] = xs[i]
+        kps[idx, 1] = np.float32(y_values[i])
+        kps[idx, 2] = np.float32(z)
+    return out.reshape(exp.shape)
+
+
+def _tone(n_frames: int, amp: float = 0.2) -> np.ndarray:
+    t = np.arange(n_frames * HOP, dtype=np.float32) / SR
+    return (amp * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+
+def _silence(n_frames: int) -> np.ndarray:
+    return np.zeros(n_frames * HOP, dtype=np.float32)
+
+
+class DefaultsUnchangedTests(unittest.TestCase):
+    def test_unset_keys_are_not_requested(self):
+        settings = parse_mouth_settings({})
+        self.assertFalse(settings["requested"])
+        self.assertFalse(settings["any_key_set"])
+        self.assertEqual(settings["ditto_mouth_open_scale"], 1.0)
+        self.assertIsNone(settings["ditto_mouth_open_cap"])
+        self.assertEqual(settings["ditto_pause_close"], 0.0)
+
+    def test_job_input_accepts_request_without_mouth_keys(self):
+        job = JobInput.from_mapping({"source_image_base64": "BBBB"})
+        applied = job.apply_to({"source_image_base64": "BBBB"})
+        self.assertNotIn("ditto_mouth_open_scale", applied)
+        self.assertNotIn("ditto_pause_close", applied)
+
+    def test_scale_one_and_pause_zero_do_not_request_edits(self):
+        settings = parse_mouth_settings(
+            {"ditto_mouth_open_scale": 1.0, "ditto_pause_close": 0.0}
+        )
+        self.assertTrue(settings["any_key_set"])
+        self.assertFalse(settings["requested"])
+
+    def test_apply_with_inactive_settings_keeps_expression(self):
+        driving = _set_lips(_exp(0.2), x_span=0.08, y_values=[-0.04, -0.02, 0.00, 0.03, 0.05, 0.01])
+        closed = _set_lips(_exp(0.0), x_span=0.05, y_values=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        out = apply_mouth_controls(driving, closed, open_scale=1.0, open_cap=None, pause_weight=0.0)
+        np.testing.assert_array_equal(out, driving)
+
+
+class BoundsValidationTests(unittest.TestCase):
+    def test_rejects_open_scale_outside_unit_interval(self):
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_mouth_open_scale": 1.2})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_mouth_open_scale": -0.1})
+        with self.assertRaises(ValueError):
+            JobInput.from_mapping({"source_image_base64": "BBBB", "ditto_mouth_open_scale": 2})
+
+    def test_rejects_bad_pause_and_timing_values(self):
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_pause_close": 1.5})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_pause_close": 0.8, "ditto_pause_attack_ms": 0})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_pause_close": 0.8, "ditto_pause_release_ms": 5000})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_pause_close": 0.8, "ditto_pause_min_ms": -1})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_mouth_open_cap": 0})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_mouth_open_scale": "wide"})
+
+    def test_accepts_valid_mouth_keys(self):
+        settings = parse_mouth_settings(
+            {
+                "ditto_mouth_open_scale": 0.7,
+                "ditto_mouth_open_cap": 0.04,
+                "ditto_pause_close": 0.9,
+                "ditto_pause_attack_ms": 80,
+                "ditto_pause_release_ms": 60,
+                "ditto_pause_min_ms": 120,
+                "ditto_closed_mouth_image_base64": "AAAA",
+            }
+        )
+        self.assertTrue(settings["requested"])
+        self.assertEqual(settings["ditto_mouth_open_scale"], 0.7)
+        self.assertEqual(settings["ditto_closed_mouth_image_base64"], "AAAA")
+
+
+class OpeningControlTests(unittest.TestCase):
+    def test_opening_scale_reduces_vertical_span_and_keeps_width(self):
+        driving = _set_lips(
+            _exp(0.3),
+            x_span=0.10,
+            y_values=[-0.05, -0.03, -0.01, 0.02, 0.04, 0.06],
+            z=0.01,
+        )
+        closed = _set_lips(
+            _exp(0.0),
+            x_span=0.06,
+            y_values=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z=0.0,
+        )
+        before_w = lip_horizontal_span(driving)
+        before_h = lip_vertical_span(driving)
+        out = apply_mouth_controls(driving, closed, open_scale=0.5, pause_weight=0.0)
+        self.assertLess(lip_vertical_span(out), before_h)
+        self.assertAlmostEqual(lip_vertical_span(out), before_h * 0.5, places=5)
+        self.assertAlmostEqual(lip_horizontal_span(out), before_w, places=6)
+        src = driving.reshape(21, 3)
+        got = out.reshape(21, 3)
+        np.testing.assert_array_equal(got[list(NON_LIP)], src[list(NON_LIP)])
+        np.testing.assert_array_equal(got[list(DITTO_LIP_KEYPOINT_INDICES), 0], src[list(DITTO_LIP_KEYPOINT_INDICES), 0])
+        np.testing.assert_array_equal(got[list(DITTO_LIP_KEYPOINT_INDICES), 2], src[list(DITTO_LIP_KEYPOINT_INDICES), 2])
+        np.testing.assert_array_equal(driving, _set_lips(
+            _exp(0.3),
+            x_span=0.10,
+            y_values=[-0.05, -0.03, -0.01, 0.02, 0.04, 0.06],
+            z=0.01,
+        ))
+
+    def test_open_cap_limits_vertical_span_without_changing_width(self):
+        driving = _set_lips(_exp(0.1), x_span=0.12, y_values=[-0.06, -0.04, 0.0, 0.03, 0.05, 0.07])
+        closed = _set_lips(_exp(0.0), x_span=0.04, y_values=[0.0] * 6)
+        out = apply_mouth_controls(driving, closed, open_scale=1.0, open_cap=0.04, pause_weight=0.0)
+        self.assertLessEqual(lip_vertical_span(out), 0.04 + 1e-5)
+        self.assertAlmostEqual(lip_horizontal_span(out), lip_horizontal_span(driving), places=6)
+
+
+class PauseClosureTests(unittest.TestCase):
+    def test_long_silence_closes_lips_toward_closed_pose(self):
+        wav = np.concatenate([_tone(20), _silence(20), _tone(20)])
+        weights = pause_close_weights(
+            wav,
+            60,
+            strength=1.0,
+            attack_ms=80,
+            release_ms=80,
+            min_pause_ms=120,
+        )
+        self.assertGreater(float(weights[28:36].mean()), 0.8)
+        driving = _set_lips(_exp(0.4), x_span=0.09, y_values=[-0.04, -0.02, 0.01, 0.03, 0.05, 0.02])
+        closed = _set_lips(_exp(0.0), x_span=0.05, y_values=[0.0] * 6)
+        opened = apply_mouth_controls(driving, closed, pause_weight=0.0)
+        closed_now = apply_mouth_controls(driving, closed, pause_weight=float(weights[32]))
+        np.testing.assert_array_equal(opened, driving)
+        lip = list(DITTO_LIP_KEYPOINT_INDICES)
+        np.testing.assert_allclose(
+            closed_now.reshape(21, 3)[lip],
+            closed.reshape(21, 3)[lip],
+            atol=1e-5,
+        )
+        np.testing.assert_array_equal(
+            closed_now.reshape(21, 3)[list(NON_LIP)],
+            driving.reshape(21, 3)[list(NON_LIP)],
+        )
+
+    def test_short_gap_between_words_is_ignored(self):
+        # 80 ms gap = 2 frames, still under the 120 ms default minimum.
+        wav = np.concatenate([_tone(12), _silence(2), _tone(12)])
+        weights = pause_close_weights(
+            wav,
+            26,
+            strength=1.0,
+            attack_ms=80,
+            release_ms=60,
+            min_pause_ms=120,
+        )
+        self.assertEqual(float(weights.max()), 0.0)
+
+    def test_pause_weights_have_no_large_frame_steps(self):
+        wav = np.concatenate([_tone(15), _silence(25), _tone(15)])
+        weights = pause_close_weights(
+            wav,
+            55,
+            strength=1.0,
+            attack_ms=80,
+            release_ms=80,
+            min_pause_ms=120,
+        )
+        steps = np.abs(np.diff(weights.astype(np.float64)))
+        self.assertLessEqual(float(steps.max()), 0.55)
+        self.assertGreater(float(weights.max()), 0.9)
+        # Reopening starts before the next speech frame.
+        speech_return = 40
+        self.assertLess(float(weights[speech_return - 1]), float(weights[speech_return - 3]))
+        self.assertEqual(float(weights[speech_return]), 0.0)
+
+    def test_speech_gate_separates_tone_from_silence(self):
+        wav = np.concatenate([_tone(10), _silence(10)])
+        gate = speech_gate(wav, 20)
+        self.assertGreater(float(gate[:10].mean()), 0.7)
+        self.assertLess(float(gate[10:].mean()), 0.3)
+
+
+if __name__ == "__main__":
+    unittest.main()

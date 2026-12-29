@@ -323,6 +323,9 @@ class JobInput:
             neutral_mouth_image_base64=_as_optional_str(raw.get("neutral_mouth_image_base64")),
             extra={k: v for k, v in raw.items() if k not in _JOB_INPUT_KEYS},
         )
+        from ditto_mouth import parse_mouth_settings
+
+        parse_mouth_settings(raw)
         if require_source and mode in ("batch", "live") and not job.has_source_media():
             raise ValueError(
                 "Provide at least one of source_image_base64 or source_video_base64 "

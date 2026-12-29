@@ -14,6 +14,8 @@ Fallback: **MuseTalk 1.5**, selected with `MODEL_BACKEND=musetalk` or per-reques
 | `src/handler.py` | Serverless entrypoint: `batch`, `live`, `health` |
 | `src/models.py` | Weights from `/runpod-volume/models`, else download on cold start; `JobInput` validation |
 | `src/ditto_likeness.py` | Lower-face PutBack mask and Ditto likeness setup kwargs |
+| `src/ditto_smile.py` | Optional speech-gated smile / grin / width offsets |
+| `src/ditto_mouth.py` | Optional lip-opening scale/cap and pause closure in expression space |
 | `src/musetalk_engine.py` | Warm in-process MuseTalk 1.5 FP16 engine |
 | `bench/run_benchmark.py` | Cold/warm latency, scale-to-zero, cost/min. Read-only unless `--endpoint-id` |
 | `client/canvas_idle_loop.html` | Single-canvas no-flash idle loop harness |
@@ -51,6 +53,19 @@ Ditto can also take a looping source video and likeness-preserving paste modes:
 - `ditto_likeness_mode`: `default` (original PutBack mask), `lower_face` (keep source eyes/forehead, generate mouth/jaw), or `full_tuned` (full face with reduced pose).
 - Fine-tuning: `ditto_mask_y_start` (0.51), `ditto_mask_y_end` (0.59), `ditto_pose_scale` (0.20), `ditto_exp_scale` (0.90).
 - `neutralize_source_lips` (default `false`): keep the source video's eyes, brows, smile, cheeks, and head motion, and replace only Ditto's 6 lip keypoints `[6, 12, 14, 17, 19, 20]` on the driving mix with a constant closed-mouth reference so audio drives the mouth. Optional `neutral_mouth_image_base64` supplies that closed-mouth portrait; otherwise the worker picks the most-closed-mouth frame from the source video. Source `x_s_info` / `f_s` stay intact so `warp_f3d` still uses the true per-frame `kp_source`.
+- Optional smile keys from the previous change: `ditto_smile_lift`, `ditto_mouth_width`, `ditto_grin`, `ditto_smile_attack_ms`, `ditto_smile_release_ms`. These only add speech-scaled lip offsets.
+
+Mouth opening and pause closure are separate optional keys. They change nothing when unset. After Ditto mixes source and audio, `_fix_exp` keeps audio only on lip keypoints `[6, 12, 14, 17, 19, 20]`. The worker edits those driving lip values immediately before `transform_keypoint`, so source `kp_source` / `warp_f3d` stay aligned with `f_s`. Lip `exp` X is treated as width and lip `exp` Y as vertical opening. That axis assignment matches LivePortrait's smile / lip sliders; confirm the rendered sign on GPU.
+
+- `ditto_mouth_open_scale` (`0..1`, inactive when unset): scales each lip keypoint's Y deviation from the closed-lip pose. `1` leaves opening unchanged. `0` removes vertical opening. Lip X, non-lip keypoints, head pose, and frame timing stay on the driving result.
+- `ditto_mouth_open_cap` (expression-space lip Y span, `0 < cap <= 1`, inactive when unset): if the current lip Y span is above the cap, interpolate lip Y toward the closed pose until the span meets the cap. Width is unchanged. The useful numeric cap depends on the identity and needs a GPU render.
+- `ditto_pause_close` (`0..1`, inactive when unset or `0`): during audio silence, ease the six lip keypoints toward the closed-lip pose. `1` reaches that pose; smaller values stop short.
+- `ditto_pause_attack_ms` (default `80`): close ease-in after a qualifying pause starts.
+- `ditto_pause_release_ms` (default `60`): reopen ease-out that begins this many milliseconds before speech returns, so the lips are opening for the next word.
+- `ditto_pause_min_ms` (default `120`): silences shorter than this are ignored, so brief gaps between words do not flap.
+- `ditto_closed_mouth_image_base64`: optional portrait of the same person with closed lips. Only its lip keypoints are copied into the closed pose. Head pose, identity, and non-lip expression stay on the source/driving mix. If this key is omitted, the worker uses `neutral_mouth_image_base64` when present, otherwise the most-closed source frame. A source that smiles with parted lips throughout needs the closed-lip portrait.
+
+Invalid ranges raise `ValueError`. Effective mouth settings are echoed as `ditto_mouth` in the batch payload and telemetry.
 
 `lower_face` sets `use_d_keys=("exp",)` so pitch/yaw/roll/t stay on the source video. The selected mode is echoed in the response and telemetry.
 
@@ -130,7 +145,8 @@ Open `client/canvas_idle_loop.html`, choose the Navy Suit idle loop, and optiona
 ## Local syntax check
 
 ```bash
-python3 -m py_compile src/handler.py src/models.py src/musetalk_engine.py bench/run_benchmark.py
+python3 -m py_compile src/handler.py src/models.py src/ditto_likeness.py src/ditto_smile.py src/ditto_mouth.py src/musetalk_engine.py bench/run_benchmark.py
+python3 -m unittest tests.test_ditto_likeness tests.test_ditto_mouth tests.test_musetalk_backend
 node --check client/canvas_idle_loop.js
 bash -n scripts/fetch_models.sh
 ```
