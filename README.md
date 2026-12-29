@@ -64,8 +64,10 @@ Mouth opening and pause closure are separate optional keys. They change nothing 
 - `ditto_pause_release_ms` (default `60`): reopen ease-out that begins this many milliseconds before speech returns, so the lips are opening for the next word.
 - `ditto_pause_min_ms` (default `120`): silences shorter than this are ignored, so brief gaps between words do not flap.
 - `ditto_closed_mouth_image_base64`: optional portrait of the same person with closed lips. Only its lip keypoints are copied into the closed pose. Head pose, identity, and non-lip expression stay on the source/driving mix. If this key is omitted, the worker uses `neutral_mouth_image_base64` when present, otherwise the most-closed source frame. A source that smiles with parted lips throughout needs the closed-lip portrait.
+- `ditto_lower_lip_raise` (`0..1`, default `0`): after open-scale and open-cap, move only the selected lip keypoints on Y toward the closed-pose Y: `y = y + raise * (1 - pause_weight) * (closed_y - y)`. The edit runs only when the lip Y span is more open than the closed pose, and it never crosses the closed Y. Upper lip, mouth corners, X, and Z stay unchanged. The `(1 - pause_weight)` factor leaves full pause closure unchanged and eases the raise as pause weights rise and fall.
+- `ditto_lower_lip_keypoints` (default `[17]`): lip indices from `[6, 12, 14, 17, 19, 20]` that receive the raise. LivePortrait does not publish upper/lower labels for these implicit keypoints. Its `lip close <-> open` slider edits keypoint 19 Y/Z and a small 17 Y, while `smile` edits 14, 20, and 17. Use this list to test 17, 19, or both.
 
-Invalid ranges raise `ValueError`. Effective mouth settings are echoed as `ditto_mouth` in the batch payload and telemetry.
+Invalid ranges raise `ValueError`. Effective mouth settings are echoed as `ditto_mouth` in the batch payload and telemetry, including `ditto_lower_lip_raise`, `ditto_lower_lip_keypoints`, and the mean and max raise actually applied.
 
 `lower_face` sets `use_d_keys=("exp",)` so pitch/yaw/roll/t stay on the source video. The selected mode is echoed in the response and telemetry.
 
