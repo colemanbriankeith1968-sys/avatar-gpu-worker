@@ -40,6 +40,10 @@ CLOSED_IMAGE_KEY = "ditto_closed_mouth_image_base64"
 LOWER_LIP_RAISE_KEY = "ditto_lower_lip_raise"
 LOWER_LIP_KEYPOINTS_KEY = "ditto_lower_lip_keypoints"
 DEFAULT_LOWER_LIP_KEYPOINTS = (17,)
+LIP_SMOOTH_KEY = "ditto_lip_smooth"
+LIP_SMOOTH_LOOKAHEAD_KEY = "ditto_lip_smooth_lookahead"
+DEFAULT_LIP_SMOOTH_LOOKAHEAD = 3
+LIP_SMOOTH_LOOKAHEAD_MAX = 12
 
 DEFAULT_PAUSE_ATTACK_MS = 80.0
 DEFAULT_PAUSE_RELEASE_MS = 60.0
@@ -61,6 +65,8 @@ MOUTH_KEYS = (
     CLOSED_IMAGE_KEY,
     LOWER_LIP_RAISE_KEY,
     LOWER_LIP_KEYPOINTS_KEY,
+    LIP_SMOOTH_KEY,
+    LIP_SMOOTH_LOOKAHEAD_KEY,
 )
 
 
@@ -146,6 +152,21 @@ def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
     if lower_raise is not None:
         lower_raise = _require_range(LOWER_LIP_RAISE_KEY, lower_raise, 0.0, 1.0)
     lower_kps = _parse_lower_lip_keypoints(inp)
+    lip_smooth = _finite_float(inp, LIP_SMOOTH_KEY, None)
+    if lip_smooth is not None:
+        lip_smooth = _require_range(LIP_SMOOTH_KEY, lip_smooth, 0.0, 1.0)
+    lookahead = _finite_float(inp, LIP_SMOOTH_LOOKAHEAD_KEY, float(DEFAULT_LIP_SMOOTH_LOOKAHEAD))
+    if lookahead is None or abs(lookahead - round(lookahead)) > 1e-6:
+        raise ValueError(
+            f"{LIP_SMOOTH_LOOKAHEAD_KEY} must be an integer in 1..{LIP_SMOOTH_LOOKAHEAD_MAX}; "
+            f"got {inp.get(LIP_SMOOTH_LOOKAHEAD_KEY)!r}"
+        )
+    lookahead_i = int(round(float(lookahead)))
+    if lookahead_i < 1 or lookahead_i > LIP_SMOOTH_LOOKAHEAD_MAX:
+        raise ValueError(
+            f"{LIP_SMOOTH_LOOKAHEAD_KEY} must be an integer in 1..{LIP_SMOOTH_LOOKAHEAD_MAX}; "
+            f"got {lookahead_i}"
+        )
     settings = {
         OPEN_SCALE_KEY: 1.0 if open_scale is None else float(open_scale),
         OPEN_CAP_KEY: None if open_cap is None else float(open_cap),
@@ -156,19 +177,23 @@ def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
         CLOSED_IMAGE_KEY: image_s,
         LOWER_LIP_RAISE_KEY: 0.0 if lower_raise is None else float(lower_raise),
         LOWER_LIP_KEYPOINTS_KEY: lower_kps,
+        LIP_SMOOTH_KEY: 0.0 if lip_smooth is None else float(lip_smooth),
+        LIP_SMOOTH_LOOKAHEAD_KEY: lookahead_i,
         "open_scale_set": open_scale is not None,
         "open_cap_set": open_cap is not None,
         "pause_close_set": pause_close is not None,
         "closed_image_set": image_s is not None,
         "lower_lip_raise_set": lower_raise is not None,
         "lower_lip_keypoints_set": _present(inp, LOWER_LIP_KEYPOINTS_KEY),
+        "lip_smooth_set": lip_smooth is not None,
+        "lip_smooth_lookahead_set": _present(inp, LIP_SMOOTH_LOOKAHEAD_KEY),
     }
     settings["requested"] = mouth_requested(settings)
     settings["any_key_set"] = any(_present(inp, key) for key in MOUTH_KEYS)
     return settings
 
 
-def mouth_requested(settings: dict[str, Any] | None) -> bool:
+def mouth_pose_requested(settings: dict[str, Any] | None) -> bool:
     settings = settings or {}
     if float(settings.get(PAUSE_CLOSE_KEY) or 0.0) > 1e-9:
         return True
@@ -179,6 +204,15 @@ def mouth_requested(settings: dict[str, Any] | None) -> bool:
     if float(settings.get(LOWER_LIP_RAISE_KEY) or 0.0) > 1e-9:
         return True
     return False
+
+
+def lip_smooth_requested(settings: dict[str, Any] | None) -> bool:
+    settings = settings or {}
+    return float(settings.get(LIP_SMOOTH_KEY) or 0.0) > 1e-9
+
+
+def mouth_requested(settings: dict[str, Any] | None) -> bool:
+    return mouth_pose_requested(settings) or lip_smooth_requested(settings)
 
 
 def speech_gate(wav: np.ndarray, n_frames: int) -> np.ndarray:
@@ -406,6 +440,12 @@ def mouth_metrics(settings: dict[str, Any], weights: np.ndarray | None, closed_s
         "lip_keypoints": list(DITTO_LIP_KEYPOINT_INDICES),
         "open_axis": "y",
         "width_axis": "x",
+        LIP_SMOOTH_KEY: float(settings.get(LIP_SMOOTH_KEY) or 0.0),
+        LIP_SMOOTH_LOOKAHEAD_KEY: int(settings.get(LIP_SMOOTH_LOOKAHEAD_KEY) or DEFAULT_LIP_SMOOTH_LOOKAHEAD),
+        "lip_step_max_before": 0.0,
+        "lip_step_max_after": 0.0,
+        "lip_smooth_mode": None,
+        "lip_smooth_latency_ms": 0,
     }
 
 
@@ -424,20 +464,29 @@ class MouthJobState:
         self.frame_idx = 0
         self.source_info_id: int | None = None
         self.applied_raises: list[float] = []
+        self.smooth_enabled = False
+        self.smooth_mode = "batch"
+        self.lips_presmoothed = False
+        self.lip_step_max_before = 0.0
+        self.lip_step_max_after = 0.0
 
     def configure(
         self,
         settings: dict[str, Any],
-        closed_exp: np.ndarray,
+        closed_exp: np.ndarray | None,
         weights: np.ndarray,
-        closed_source: str,
+        closed_source: str | None,
     ) -> None:
         self.enabled = True
         self.settings = settings
-        self.closed_exp = copy_exp_with_shape(closed_exp)
+        self.closed_exp = None if closed_exp is None else copy_exp_with_shape(closed_exp)
         self.weights = np.asarray(weights, dtype=np.float32).reshape(-1)
         self.closed_source = closed_source
         self.applied_raises = []
+        self.smooth_enabled = lip_smooth_requested(settings)
+        self.lips_presmoothed = False
+        self.lip_step_max_before = 0.0
+        self.lip_step_max_after = 0.0
 
     def weight_for_frame(self, frame_idx: int) -> float:
         if self.weights is None or self.weights.size == 0:
@@ -450,7 +499,9 @@ class MouthJobState:
         return float(self.weights[idx])
 
     def apply_to_driving_info(self, x_d_info: dict[str, Any], frame_idx: int) -> None:
-        if not self.enabled or self.closed_exp is None or self.settings is None:
+        if not self.enabled or self.settings is None:
+            return
+        if self.closed_exp is None:
             return
         exp = x_d_info.get("exp")
         if exp is None:
@@ -497,7 +548,12 @@ def install_mouth_hook() -> None:
         return
 
     def hooked_transform(kp_info):
-        if JOB.enabled and JOB.source_info_id is not None and id(kp_info) != JOB.source_info_id:
+        if (
+            JOB.enabled
+            and not JOB.lips_presmoothed
+            and JOB.source_info_id is not None
+            and id(kp_info) != JOB.source_info_id
+        ):
             JOB.apply_to_driving_info(kp_info, JOB.frame_idx)
         return original_transform(kp_info)
 
@@ -513,6 +569,285 @@ def install_mouth_hook() -> None:
     motion_stitch_mod.transform_keypoint = hooked_transform
     motion_stitch_mod.MotionStitch.__call__ = hooked_call
     _HOOKED = True
+
+
+def _lip_array(exp: Any) -> np.ndarray:
+    return exp_as_keypoints(exp)[list(DITTO_LIP_KEYPOINT_INDICES)].astype(np.float64, copy=True)
+
+
+def lip_step_max(exps: list[np.ndarray]) -> float:
+    if len(exps) < 2:
+        return 0.0
+    lips = np.stack([_lip_array(exp) for exp in exps], axis=0)
+    steps = np.max(np.abs(np.diff(lips, axis=0)), axis=(1, 2))
+    return float(steps.max()) if steps.size else 0.0
+
+
+def _zero_phase_smooth(lips: np.ndarray, radius: int) -> np.ndarray:
+    """Symmetric triangular smooth. Edge frames hold, so a centered peak does not shift."""
+    radius = max(1, int(radius))
+    t = lips.shape[0]
+    if t == 1:
+        return lips.copy()
+    ramp = np.arange(1, radius + 2, dtype=np.float64)
+    kernel = np.concatenate([ramp, ramp[-2::-1]])
+    kernel /= kernel.sum()
+    out = np.empty_like(lips)
+    pad = np.pad(lips, ((radius, radius), (0, 0), (0, 0)), mode="edge")
+    for i in range(lips.shape[1]):
+        for j in range(lips.shape[2]):
+            out[:, i, j] = np.convolve(pad[:, i, j], kernel, mode="valid")
+    return out
+
+
+def _closure_pins(lips: np.ndarray, radius: int) -> np.ndarray:
+    """Pin frames that are local opening minima and clearly more closed than nearby frames."""
+    y = lips[:, :, 1]
+    openness = y.max(axis=1) - y.min(axis=1)
+    t = len(openness)
+    pins = np.zeros(t, dtype=bool)
+    for i in range(t):
+        lo = max(0, i - radius)
+        hi = min(t, i + radius + 1)
+        local = openness[lo:hi]
+        floor = float(local.min())
+        peak = float(local.max())
+        if openness[i] > floor + 1e-6:
+            continue
+        if peak - openness[i] <= max(0.15 * peak, 1e-4):
+            continue
+        pins[i] = True
+    return pins
+
+
+def smooth_lip_sequence(
+    exps: list[Any],
+    *,
+    strength: float,
+    radius: int = DEFAULT_LIP_SMOOTH_LOOKAHEAD,
+) -> list[np.ndarray]:
+    """Zero-phase lip smooth that keeps input closures on the same frame and depth.
+
+    Large one-frame moves are spread across the window. Closure frames are pinned
+    after smoothing, then neighbouring frames are pulled toward each pinned
+    closure so the lips ease in before it and ease out after it.
+    """
+    strength = float(np.clip(strength, 0.0, 1.0))
+    copies = [copy_exp_with_shape(exp) for exp in exps]
+    if strength <= 1e-12 or len(copies) == 0:
+        return copies
+    radius = max(1, int(radius))
+    lips = np.stack([_lip_array(exp) for exp in copies], axis=0)
+    smoothed = _zero_phase_smooth(lips, radius)
+    mixed = (1.0 - strength) * lips + strength * smoothed
+    pins = _closure_pins(lips, radius)
+    mixed[pins] = lips[pins]
+    for i, pinned in enumerate(pins):
+        if not pinned:
+            continue
+        for dist in range(1, radius + 1):
+            pull = strength * (1.0 - dist / float(radius + 1))
+            for nb in (i - dist, i + dist):
+                if nb < 0 or nb >= len(mixed) or pins[nb]:
+                    continue
+                mixed[nb] = (1.0 - pull) * mixed[nb] + pull * lips[i]
+    mixed[pins] = lips[pins]
+    lip_idx = list(DITTO_LIP_KEYPOINT_INDICES)
+    out = []
+    for exp, lip in zip(copies, mixed):
+        kps = exp.reshape(-1, DITTO_NUM_KEYPOINTS, 3)
+        kps[:, lip_idx, :] = lip.astype(kps.dtype, copy=False)
+        out.append(exp)
+    return out
+
+
+def smooth_lip_sequence_chunked(
+    exps: list[Any],
+    *,
+    strength: float,
+    radius: int,
+    chunk: int,
+) -> list[np.ndarray]:
+    """Apply the same local smoother while feeding frames in chunks, then flush."""
+    strength = float(np.clip(strength, 0.0, 1.0))
+    if strength <= 1e-12:
+        return [copy_exp_with_shape(exp) for exp in exps]
+    # The smoother is a fixed window, so chunking only changes arrival order.
+    # Emitting a frame once `radius` future frames exist matches the full pass
+    # except at the tail, which is flushed with the frames that remain.
+    held: list[Any] = []
+    emitted: list[np.ndarray] = []
+    produced = 0
+    for start in range(0, len(exps), max(1, int(chunk))):
+        held.extend(exps[start:start + max(1, int(chunk))])
+        ready = len(held) - radius
+        while produced < ready:
+            window = held[max(0, produced - radius):produced + radius + 1]
+            local = produced - max(0, produced - radius)
+            smoothed = smooth_lip_sequence(window, strength=strength, radius=radius)
+            emitted.append(smoothed[local])
+            produced += 1
+    while produced < len(held):
+        window = held[max(0, produced - radius):]
+        local = produced - max(0, produced - radius)
+        smoothed = smooth_lip_sequence(window, strength=strength, radius=radius)
+        emitted.append(smoothed[local])
+        produced += 1
+    return emitted
+
+
+_STITCH_HOOKED = False
+
+
+def install_lip_smooth_hook(sdk_cls) -> None:
+    """Buffer driving frames before stitch so lip smoothing can look ahead."""
+    global _STITCH_HOOKED
+    if _STITCH_HOOKED or getattr(sdk_cls, "_lip_smooth_hooked", False):
+        _STITCH_HOOKED = True
+        return
+    original = sdk_cls._motion_stitch_worker
+
+    def _emit(self, item) -> None:
+        frame_idx, x_d_info, ctrl_kwargs = item
+        x_s_info = self.source_info["x_s_info_lst"][frame_idx]
+        x_s, x_d = self.motion_stitch(x_s_info, x_d_info, **ctrl_kwargs)
+        self.warp_f3d_queue.put([frame_idx, x_s, x_d])
+
+    def _prepare(item, gen_idx: int):
+        frame_idx, x_d_info, ctrl_kwargs = item
+        info = dict(x_d_info)
+        if "exp" in info:
+            info["exp"] = copy_exp_with_shape(info["exp"])
+        if JOB.enabled and JOB.closed_exp is not None:
+            JOB.apply_to_driving_info(info, gen_idx)
+        return [frame_idx, info, ctrl_kwargs]
+
+    def hooked(self):
+        # setup() starts this thread before the job configures mouth keys.
+        # Decide once the first driving frame arrives, after that configure.
+        import queue as queue_mod
+
+        first = None
+        while first is None and not self.stop_event.is_set():
+            try:
+                first = self.motion_stitch_queue.get(timeout=1)
+            except queue_mod.Empty:
+                continue
+        if first is None:
+            self.warp_f3d_queue.put(None)
+            return
+        if not JOB.smooth_enabled or JOB.settings is None:
+            _emit_plain(self, first)
+            return original_rest(self)
+        self.motion_stitch_queue.put(first)
+        return smooth_loop(self)
+
+    def _emit_plain(self, item) -> None:
+        frame_idx, x_d_info, ctrl_kwargs = item
+        x_s_info = self.source_info["x_s_info_lst"][frame_idx]
+        x_s, x_d = self.motion_stitch(x_s_info, x_d_info, **ctrl_kwargs)
+        self.warp_f3d_queue.put([frame_idx, x_s, x_d])
+
+    def original_rest(self):
+        import queue as queue_mod
+
+        while not self.stop_event.is_set():
+            try:
+                item = self.motion_stitch_queue.get(timeout=1)
+            except queue_mod.Empty:
+                continue
+            if item is None:
+                self.warp_f3d_queue.put(None)
+                break
+            _emit_plain(self, item)
+
+    def smooth_loop(self):
+        strength = float(JOB.settings.get(LIP_SMOOTH_KEY) or 0.0)
+        radius = int(JOB.settings.get(LIP_SMOOTH_LOOKAHEAD_KEY) or DEFAULT_LIP_SMOOTH_LOOKAHEAD)
+        batch_full = JOB.smooth_mode != "live"
+        pending: list = []
+        raw_exps: list[np.ndarray] = []
+        gen_idx = 0
+        JOB.lips_presmoothed = True
+        JOB._smooth_emitted = 0
+        JOB._smooth_after = []
+        import queue as queue_mod
+
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    item = self.motion_stitch_queue.get(timeout=1)
+                except queue_mod.Empty:
+                    continue
+                if item is None:
+                    break
+                prepared = _prepare(item, gen_idx)
+                pending.append(prepared)
+                raw_exps.append(copy_exp_with_shape(prepared[1]["exp"]))
+                gen_idx += 1
+                if not batch_full and len(pending) > radius:
+                    _release_ready(self, pending, raw_exps, strength, radius, flush=False)
+            JOB.lip_step_max_before = lip_step_max(raw_exps)
+            if batch_full:
+                smoothed = smooth_lip_sequence(raw_exps, strength=strength, radius=radius)
+                for item, exp in zip(pending, smoothed):
+                    item[1]["exp"] = exp
+                    _emit(self, item)
+                JOB.lip_step_max_after = lip_step_max(smoothed)
+            elif pending:
+                _release_ready(self, pending, raw_exps, strength, radius, flush=True)
+        finally:
+            JOB.lips_presmoothed = False
+        self.warp_f3d_queue.put(None)
+
+    def _release_ready(self, pending, raw_exps, strength, radius, flush: bool) -> None:
+        if not hasattr(JOB, "_smooth_emitted"):
+            JOB._smooth_emitted = 0
+            JOB._smooth_after = []
+        while pending and (flush or len(raw_exps) - JOB._smooth_emitted > radius):
+            idx = JOB._smooth_emitted
+            if flush and idx >= len(pending):
+                break
+            if not flush and idx + radius >= len(raw_exps):
+                break
+            start = max(0, idx - radius)
+            end = len(raw_exps) if flush else min(len(raw_exps), idx + radius + 1)
+            window = raw_exps[start:end]
+            local = idx - start
+            smoothed = smooth_lip_sequence(window, strength=strength, radius=radius)
+            item = pending[idx]
+            item[1]["exp"] = smoothed[local]
+            JOB._smooth_after.append(copy_exp_with_shape(smoothed[local]))
+            _emit(self, item)
+            JOB._smooth_emitted += 1
+        if flush:
+            JOB.lip_step_max_after = lip_step_max(getattr(JOB, "_smooth_after", []))
+            JOB._smooth_emitted = 0
+            JOB._smooth_after = []
+            pending.clear()
+
+    hooked._lip_smooth_hook = True  # type: ignore[attr-defined]
+    sdk_cls._motion_stitch_worker = hooked
+    sdk_cls._lip_smooth_hooked = True
+    _STITCH_HOOKED = True
+
+
+def lip_smooth_stats() -> dict[str, Any]:
+    lookahead = DEFAULT_LIP_SMOOTH_LOOKAHEAD
+    mode = None
+    latency = 0
+    if JOB.settings is not None:
+        lookahead = int(JOB.settings.get(LIP_SMOOTH_LOOKAHEAD_KEY) or DEFAULT_LIP_SMOOTH_LOOKAHEAD)
+    if JOB.smooth_enabled:
+        mode = "live_lookahead" if JOB.smooth_mode == "live" else "batch_full"
+        latency = int(round(lookahead * FRAME_MS)) if JOB.smooth_mode == "live" else 0
+    return {
+        "lip_step_max_before": round(float(JOB.lip_step_max_before), 6),
+        "lip_step_max_after": round(float(JOB.lip_step_max_after), 6),
+        "lip_smooth_mode": mode,
+        "lip_smooth_latency_ms": latency,
+        LIP_SMOOTH_LOOKAHEAD_KEY: lookahead,
+    }
 
 
 def reset_mouth_hook_for_tests() -> None:

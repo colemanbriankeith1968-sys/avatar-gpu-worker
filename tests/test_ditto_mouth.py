@@ -16,9 +16,12 @@ from ditto_likeness import DITTO_LIP_KEYPOINT_INDICES  # noqa: E402
 from ditto_mouth import (  # noqa: E402
     apply_mouth_controls,
     lip_horizontal_span,
+    lip_step_max,
     lip_vertical_span,
     parse_mouth_settings,
     pause_close_weights,
+    smooth_lip_sequence,
+    smooth_lip_sequence_chunked,
     speech_gate,
 )
 from models import JobInput  # noqa: E402
@@ -349,6 +352,81 @@ class LowerLipRaiseTests(unittest.TestCase):
         )
         self.assertTrue(settings["requested"])
         self.assertEqual(settings["ditto_lower_lip_keypoints"], [17, 19])
+
+
+def _lip_frame(open_y: float, other: float = 0.0) -> np.ndarray:
+    exp = np.zeros((1, 63), dtype=np.float32)
+    kps = exp.reshape(21, 3)
+    # Lip set [6, 12, 14, 17, 19, 20]. Y span tracks `open_y`.
+    kps[6, 1] = -open_y
+    kps[12, 1] = -0.5 * open_y
+    kps[14, 1] = 0.0
+    kps[17, 1] = open_y
+    kps[19, 1] = 0.25 * open_y
+    kps[20, 1] = 0.1 * open_y
+    kps[0, 0] = other
+    kps[3, 1] = other
+    return exp
+
+
+class LipSmoothTests(unittest.TestCase):
+    def test_default_smooth_is_noop_and_validated(self):
+        settings = parse_mouth_settings({})
+        self.assertEqual(settings["ditto_lip_smooth"], 0.0)
+        self.assertFalse(settings["requested"])
+        frames = [_lip_frame(0.08), _lip_frame(0.0), _lip_frame(0.08)]
+        out = smooth_lip_sequence(frames, strength=0.0, radius=3)
+        for src, got in zip(frames, out):
+            np.testing.assert_array_equal(got, src)
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lip_smooth": 1.4})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lip_smooth": 0.5, "ditto_lip_smooth_lookahead": 0})
+        with self.assertRaises(ValueError):
+            JobInput.from_mapping({"source_image_base64": "BBBB", "ditto_lip_smooth": -0.2})
+        on = parse_mouth_settings({"ditto_lip_smooth": 0.6})
+        self.assertTrue(on["requested"])
+
+    def test_one_frame_snap_spreads_and_keeps_closure(self):
+        frames = [_lip_frame(0.10) for _ in range(4)]
+        frames[2] = _lip_frame(0.0)
+        out = smooth_lip_sequence(frames, strength=1.0, radius=3)
+        np.testing.assert_allclose(out[2], frames[2], atol=1e-6)
+        before = lip_step_max(frames)
+        after = lip_step_max(out)
+        self.assertGreater(before, 0.09)
+        self.assertLess(after, before)
+        # Neighbours moved toward the closure instead of staying fully open.
+        self.assertLess(lip_vertical_span(out[1]), lip_vertical_span(frames[1]) - 1e-4)
+        self.assertLess(lip_vertical_span(out[3]), lip_vertical_span(frames[3]) - 1e-4)
+        # Non-lip keypoints stay put.
+        np.testing.assert_array_equal(out[1].reshape(21, 3)[0], frames[1].reshape(21, 3)[0])
+        np.testing.assert_array_equal(out[1].reshape(21, 3)[3], frames[1].reshape(21, 3)[3])
+
+    def test_back_to_back_closures_and_long_pause_stay_closed(self):
+        frames = [_lip_frame(0.09), _lip_frame(0.0), _lip_frame(0.0), _lip_frame(0.09)]
+        out = smooth_lip_sequence(frames, strength=0.8, radius=3)
+        np.testing.assert_allclose(out[1], frames[1], atol=1e-6)
+        np.testing.assert_allclose(out[2], frames[2], atol=1e-6)
+        pause = [_lip_frame(0.08)] + [_lip_frame(0.0) for _ in range(8)] + [_lip_frame(0.08)]
+        paused = smooth_lip_sequence(pause, strength=1.0, radius=3)
+        for i in range(1, 9):
+            self.assertLess(lip_vertical_span(paused[i]), 0.02)
+
+    def test_symmetric_signal_has_no_lag(self):
+        opens = [0.02, 0.04, 0.06, 0.08, 0.06, 0.04, 0.02]
+        frames = [_lip_frame(v) for v in opens]
+        out = smooth_lip_sequence(frames, strength=0.7, radius=2)
+        spans = [lip_vertical_span(exp) for exp in out]
+        self.assertEqual(int(np.argmax(spans)), 3)
+
+    def test_chunked_window_matches_unchunked_window(self):
+        frames = [_lip_frame(0.10), _lip_frame(0.09), _lip_frame(0.0), _lip_frame(0.08), _lip_frame(0.07), _lip_frame(0.02)]
+        full = smooth_lip_sequence_chunked(frames, strength=0.9, radius=2, chunk=len(frames))
+        chunked = smooth_lip_sequence_chunked(frames, strength=0.9, radius=2, chunk=2)
+        self.assertEqual(len(full), len(chunked))
+        for a, b in zip(full, chunked):
+            np.testing.assert_allclose(a, b, atol=1e-6)
 
 
 if __name__ == "__main__":
