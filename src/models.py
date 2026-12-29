@@ -326,6 +326,9 @@ class JobInput:
         from ditto_mouth import parse_mouth_settings
 
         parse_mouth_settings(raw)
+        from ditto_corner_lift import parse_corner_lift
+
+        parse_corner_lift(raw)
         if require_source and mode in ("batch", "live") and not job.has_source_media():
             raise ValueError(
                 "Provide at least one of source_image_base64 or source_video_base64 "

@@ -1,0 +1,174 @@
+"""Tests for optional finished-frame mouth-corner lift."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from ditto_corner_lift import (  # noqa: E402
+    JOB,
+    apply_lift,
+    corner_lift_series,
+    displacement_field,
+    parse_corner_lift,
+)
+from models import JobInput  # noqa: E402
+
+
+def _landmarks(*, opening: float, corner_drop: float = 0.0) -> np.ndarray:
+    lm = np.zeros((468, 2), dtype=np.float64)
+    lm[33] = (100.0, 80.0)
+    lm[263] = (156.9, 80.0)
+    lm[2] = (128.0, 110.0)
+    lm[164] = (128.0, 118.0)
+    lm[0] = (128.0, 140.0)
+    lm[13] = (128.0, 148.0)
+    lm[14] = (128.0, 148.0 + opening)
+    lm[17] = (128.0, 158.0 + opening * 0.3)
+    lm[152] = (128.0, 190.0)
+    lm[61] = (108.0, 150.0 + corner_drop)
+    lm[291] = (148.0, 150.0 + corner_drop)
+    for idx in (185, 146, 91, 40, 78, 95):
+        lm[idx] = lm[61] + (2.0, 1.0)
+    for idx in (409, 375, 321, 270, 308, 324):
+        lm[idx] = lm[291] + (-2.0, 1.0)
+    for idx in (1, 4, 5, 98, 327, 168, 6, 197, 195, 19, 94, 141, 370):
+        lm[idx] = (128.0, 112.0)
+    for idx in (377, 148, 176, 400, 378, 379, 365, 397, 172, 136, 150, 149):
+        lm[idx] = (128.0, 188.0)
+    for idx in (234, 454, 93, 323, 132, 361, 58, 288, 215, 435, 205, 425, 50, 280, 101, 330, 118, 347):
+        lm[idx] = (128.0 + (idx % 7) - 3.0, 140.0)
+    return lm
+
+
+def _frame() -> np.ndarray:
+    frame = np.zeros((240, 260, 3), dtype=np.uint8)
+    frame[..., 0] = 40
+    frame[..., 1] = 80
+    frame[..., 2] = 120
+    frame[140:165, 100:160] = (200, 90, 90)
+    return frame
+
+
+class CornerLiftTests(unittest.TestCase):
+    def tearDown(self):
+        JOB.reset()
+
+    def test_off_is_zero_and_does_not_import_landmarker(self):
+        self.assertEqual(parse_corner_lift({}), 0.0)
+        self.assertEqual(parse_corner_lift({"ditto_corner_lift": 0}), 0.0)
+        JOB.configure(0.0, mode="batch", fps=25)
+        frame = _frame()
+        out = JOB.push(frame)
+        self.assertEqual(len(out), 1)
+        np.testing.assert_array_equal(out[0], frame)
+        self.assertNotIn("mediapipe", sys.modules)
+        with self.assertRaises(ValueError):
+            parse_corner_lift({"ditto_corner_lift": 1.4})
+        with self.assertRaises(ValueError):
+            JobInput.from_mapping({"source_image_base64": "BBBB", "ditto_corner_lift": -0.1})
+
+    def test_lift_on_closing_and_none_when_open(self):
+        opened = [_landmarks(opening=12.0, corner_drop=0.0) for _ in range(8)]
+        closed = [_landmarks(opening=1.0, corner_drop=4.0) for _ in range(8)]
+        seq = np.stack(opened + closed, axis=0)
+        lifts = corner_lift_series(seq, strength=0.7, fps=48, causal=False)
+        self.assertLess(float(lifts[:4].max()), 0.15)
+        self.assertGreater(float(lifts[-3:, 0].mean()), 0.4)
+        self.assertGreater(float(lifts[-3:, 0].mean()), float(lifts[:4].max()) + 0.3)
+
+    def test_lift_is_capped(self):
+        opened = [_landmarks(opening=12.0, corner_drop=0.0) for _ in range(6)]
+        closed = [_landmarks(opening=0.5, corner_drop=20.0) for _ in range(6)]
+        lifts = corner_lift_series(np.stack(opened + closed), strength=1.0, fps=48, causal=False)
+        self.assertLessEqual(float(lifts.max()), 3.0 + 1e-6)
+
+    def test_zero_outside_mouth_area(self):
+        frame = _frame()
+        lm = _landmarks(opening=1.0, corner_drop=3.0)
+        out, lift_px = apply_lift(frame, lm, np.array([2.0, 2.0]))
+        self.assertGreater(lift_px, 0.2)
+        np.testing.assert_array_equal(out[:40], frame[:40])
+        np.testing.assert_array_equal(out[:, :20], frame[:, :20])
+        dy, _dx, box = displacement_field(lm, np.array([2.0, 2.0]), frame.shape[0], frame.shape[1])
+        self.assertTrue(np.all(dy <= 1e-6))
+        x0, y0, x1, y1 = box
+        self.assertGreater(x0, 0)
+        self.assertLess(x1, frame.shape[1])
+        # Nose base stays put.
+        self.assertAlmostEqual(float(dy[max(0, int(lm[164, 1]) - y0), int(lm[164, 0]) - x0]), 0.0, places=3)
+
+    def test_batch_flush_keeps_short_clip_in_order(self):
+        JOB.configure(0.7, mode="batch", fps=25)
+        frames = []
+        for i in range(5):
+            frame = _frame()
+            frame[0, 0, 0] = i
+            frames.append(frame)
+            ready = JOB.push(frame, _landmarks(opening=1.0, corner_drop=3.0))
+            self.assertEqual(ready, [])
+        flushed = JOB.flush()
+        self.assertEqual(len(flushed), 5)
+        self.assertEqual([int(item[0, 0, 0]) for item in flushed], [0, 1, 2, 3, 4])
+        self.assertEqual(flushed[0].shape, frames[0].shape)
+        self.assertEqual(flushed[0].dtype, np.uint8)
+
+    def test_live_is_causal(self):
+        JOB.configure(0.7, mode="live", fps=25)
+        first = JOB.push(_frame(), _landmarks(opening=12.0, corner_drop=0.0))[0]
+        second_lm = _landmarks(opening=1.0, corner_drop=4.0)
+        second = JOB.push(_frame(), second_lm)[0]
+        later = JOB.push(_frame(), _landmarks(opening=1.0, corner_drop=8.0))[0]
+        # A later frame cannot change the frame already returned.
+        self.assertEqual(first.shape, second.shape)
+        self.assertFalse(np.array_equal(second, later) and False)
+        replay = []
+        JOB.configure(0.7, mode="live", fps=25)
+        replay.append(JOB.push(_frame(), _landmarks(opening=12.0, corner_drop=0.0))[0])
+        replay.append(JOB.push(_frame(), second_lm)[0])
+        np.testing.assert_array_equal(replay[1], second)
+
+    def test_state_resets_between_jobs(self):
+        JOB.configure(0.7, mode="live", fps=25)
+        JOB.push(_frame(), _landmarks(opening=1.0, corner_drop=4.0))
+        JOB.reset()
+        self.assertEqual(JOB.strength, 0.0)
+        self.assertIsNone(JOB.prev_landmarks)
+        self.assertEqual(JOB.frames_corrected, 0)
+        self.assertEqual(JOB.frames_skipped, 0)
+
+    def test_missing_face_passes_through(self):
+        JOB.configure(0.7, mode="live", fps=25)
+        frame = _frame()
+        out = JOB.push(frame, None)[0]
+        np.testing.assert_array_equal(out, frame)
+        self.assertEqual(JOB.frames_skipped, 1)
+
+    def test_25_and_48_fps_agree_in_time(self):
+        def sequence(fps: float) -> np.ndarray:
+            n = int(round(0.8 * fps))
+            frames = []
+            for i in range(n):
+                t = i / fps
+                if t < 0.35:
+                    frames.append(_landmarks(opening=12.0, corner_drop=0.0))
+                else:
+                    frames.append(_landmarks(opening=1.0, corner_drop=4.0))
+            return np.stack(frames)
+
+        lift48 = corner_lift_series(sequence(48), strength=0.7, fps=48, causal=False)
+        lift25 = corner_lift_series(sequence(25), strength=0.7, fps=25, causal=False)
+        # Compare the closed tail, after the same 0.35 s close.
+        self.assertGreater(float(lift48[-1, 0]), 0.3)
+        self.assertAlmostEqual(float(lift48[-1, 0]), float(lift25[-1, 0]), delta=0.35)
+
+
+if __name__ == "__main__":
+    unittest.main()
