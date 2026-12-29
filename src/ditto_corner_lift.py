@@ -66,7 +66,18 @@ ANCHORS = (
 GRID_H = 18
 GRID_W = 22
 JUMP_EYE_FRAC = 0.35
-EASE_MS = 80.0
+EASE_MS = 160.0
+GAP_FILL_MS = 200.0
+# den is the smoothed speech weight behind the baseline. Normal speech on the
+# reference track stays above 0.16. A pause still has den above 0.0035 at 1.5 s,
+# then den collapses and the old num/max(den, 1e-3) baseline jumped to the cap.
+CONF_FULL_DEN = 0.0035
+CONF_ZERO_DEN = 0.0004
+# Live cannot see future frames, so the speaking baseline follows the open-mouth
+# corner position faster than the 750 ms batch window. The slow weight still
+# decides when recent speech has run out.
+LIVE_BASE_MS = 80.0
+SERIES_IDS = (NOSE, UPPER_INNER, LOWER_INNER, EYE_A, EYE_B, LEFT_CORNER, RIGHT_CORNER)
 
 _LANDMARKER = None
 _LANDMARKER_FAILED = False
@@ -148,14 +159,13 @@ def corner_lift_series(
         return lifts
     scale = np.array([_scale(lm[i]) for i in range(n)], dtype=np.float64)
     if causal:
-        smoothed = np.empty_like(lm)
-        prev = None
-        sig = sigma_frames(LM_SIGMA_MS, fps)
-        for i in range(n):
-            prev = causal_smooth_step(prev, lm[i], sig)
-            smoothed[i] = prev
+        # Live uses the current landmarks. Extra causal landmark smoothing only adds lag.
+        smoothed = lm
     else:
-        smoothed = gaussian_smooth(lm, sigma_frames(LM_SIGMA_MS, fps))
+        smoothed = lm.copy()
+        sig = sigma_frames(LM_SIGMA_MS, fps)
+        for idx in SERIES_IDS:
+            smoothed[:, idx, :] = gaussian_smooth(lm[:, idx, :], sig)
     nose_y = smoothed[:, NOSE, 1]
     opening = np.linalg.norm(smoothed[:, UPPER_INNER] - smoothed[:, LOWER_INNER], axis=1)
     o0 = OPEN_FULL_PX * scale
@@ -179,18 +189,37 @@ def corner_lift_series(
         cy = smoothed[:, idx, 1] - nose_y
         if causal:
             base = np.empty(n, dtype=np.float64)
-            num = 0.0
+            held = None
             den = 0.0
             alpha = 1.0 - math.exp(-1.0 / max(win, 1e-3))
+            fast = 1.0 - math.exp(-1.0 / max(sigma_frames(LIVE_BASE_MS, fps), 1e-3))
+            den_arr = np.empty(n, dtype=np.float64)
             for i in range(n):
-                num = (1.0 - alpha) * num + alpha * float(cy[i] * weight[i])
+                if held is None:
+                    held = float(cy[i])
+                elif weight[i] > 0.05:
+                    held = (1.0 - fast) * held + fast * float(cy[i])
                 den = (1.0 - alpha) * den + alpha * float(weight[i])
-                base[i] = num / max(den, 1e-3)
+                base[i] = held
+                den_arr[i] = den
+            den = den_arr
         else:
             num = gaussian_smooth(cy * weight, win)
             den = gaussian_smooth(weight, win)
             base = num / np.maximum(den, 1e-3)
-        lift = np.clip(cy - base, 0.0, None) * float(strength) * cw
+        conf = np.clip((den - CONF_ZERO_DEN) / (CONF_FULL_DEN - CONF_ZERO_DEN), 0.0, 1.0)
+        conf = conf * conf * (3.0 - 2.0 * conf)
+        if causal:
+            prev_c = None
+            smoothed_conf = np.empty(n, dtype=np.float64)
+            sig_c = sigma_frames(LIFT_SIGMA_MS, fps)
+            for i in range(n):
+                prev_c = causal_smooth_step(prev_c, np.array([conf[i]]), sig_c)
+                smoothed_conf[i] = float(prev_c[0])
+            conf = smoothed_conf
+        else:
+            conf = gaussian_smooth(conf, sigma_frames(LIFT_SIGMA_MS, fps))
+        lift = np.clip(cy - base, 0.0, None) * float(strength) * cw * conf
         cap = CORNER_MAX_PX * scale
         lift = np.clip(lift, 0.0, cap)
         if causal:
@@ -205,6 +234,30 @@ def corner_lift_series(
             lift = gaussian_smooth(lift, sigma_frames(LIFT_SIGMA_MS, fps))
         lifts[:, side] = np.clip(lift, 0.0, cap)
     return lifts
+
+
+def _fill_short_gaps(items: list[np.ndarray | None], fps: float) -> list[np.ndarray | None]:
+    """Linearly fill landmark gaps up to GAP_FILL_MS. Longer gaps stay empty."""
+    out = list(items)
+    max_gap = max(1, int(round(GAP_FILL_MS * float(fps) / 1000.0)))
+    n = len(out)
+    i = 0
+    while i < n:
+        if out[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < n and out[j] is None:
+            j += 1
+        gap = j - i
+        if i > 0 and j < n and gap <= max_gap and out[i - 1] is not None and out[j] is not None:
+            left = out[i - 1]
+            right = out[j]
+            for k in range(gap):
+                t = (k + 1) / float(gap + 1)
+                out[i + k] = (1.0 - t) * left + t * right
+        i = j
+    return out
 
 
 def _control_displacements(landmarks: np.ndarray, lifts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -334,7 +387,7 @@ def apply_lift(frame: np.ndarray, landmarks: np.ndarray, lifts: np.ndarray) -> t
         crop,
         xx - x0 - dx,
         yy - y0 - dy,
-        interpolation=cv2.INTER_LINEAR,
+        interpolation=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_REFLECT,
     )
     out = np.array(frame, copy=True)
@@ -404,9 +457,17 @@ class CornerLiftJob:
         self.live_lift = np.zeros(2, dtype=np.float64)
         self.live_base_num = np.zeros(2, dtype=np.float64)
         self.live_base_den = np.zeros(2, dtype=np.float64)
+        self.live_base = np.zeros(2, dtype=np.float64)
+        self.live_base_ready = False
         self.ease = 1.0
         self.last_lifts = np.zeros(2, dtype=np.float64)
         self.last_good: np.ndarray | None = None
+        self.jump_candidate: np.ndarray | None = None
+        self.lift_trace: list[float] = []
+        self.live_conf = 0.0
+        self._series_ready = False
+        self._cached_lm: list[np.ndarray | None] = []
+        self._cached_lift: list[np.ndarray] = []
 
     @property
     def enabled(self) -> bool:
@@ -469,10 +530,18 @@ class CornerLiftJob:
         src = np.asarray(frame)
         if landmarks is None:
             landmarks = self._detect(src)
-        bad = landmarks is None or self._jump(landmarks)
-        if bad:
-            self.ease = 0.0
-            landmarks = None
+        if landmarks is not None and self._jump(landmarks):
+            if self.jump_candidate is not None and not self._far(landmarks, self.jump_candidate):
+                # The face stayed at the new position, so accept it.
+                self.jump_candidate = None
+            else:
+                self.jump_candidate = np.asarray(landmarks, dtype=np.float64)
+                landmarks = None
+        elif landmarks is not None:
+            self.jump_candidate = None
+        if landmarks is None:
+            step = (1000.0 / self.fps) / EASE_MS
+            self.ease = max(0.0, self.ease - step)
         else:
             self.prev_landmarks = landmarks
             self.last_good = landmarks
@@ -486,6 +555,7 @@ class CornerLiftJob:
             return [out]
         self.frames.append(src)
         self.landmarks.append(None if landmarks is None else np.asarray(landmarks, dtype=np.float64))
+        self._series_ready = False
         ready = []
         hold = self._lookahead()
         while self.emitted < len(self.frames) and len(self.frames) - self.emitted > hold:
@@ -512,30 +582,58 @@ class CornerLiftJob:
         self.frames = self.frames[keep_from:]
         self.landmarks = self.landmarks[keep_from:]
         self.emitted -= keep_from
+        self._series_ready = False
 
-    def _window_landmarks(self, index: int) -> tuple[np.ndarray, int] | None:
-        radius = self._lookahead()
-        start = max(0, index - radius)
-        end = min(len(self.landmarks), index + radius + 1)
-        window = self.landmarks[start:end]
-        if any(item is None for item in window):
-            return None
-        stacked = np.stack(window, axis=0)
-        return stacked, index - start
+    def _far(self, a: np.ndarray, b: np.ndarray) -> bool:
+        limit = JUMP_EYE_FRAC * eye_distance(a)
+        for idx in (LEFT_CORNER, RIGHT_CORNER, NOSE):
+            if float(np.linalg.norm(a[idx] - b[idx])) > limit:
+                return True
+        return False
+
+    def _prepare_batch_series(self) -> None:
+        if self._series_ready:
+            return
+        filled = _fill_short_gaps(self.landmarks, self.fps)
+        n = len(filled)
+        self._cached_lm = filled
+        self._cached_lift = [np.zeros(2, dtype=np.float64) for _ in range(n)]
+        i = 0
+        while i < n:
+            if filled[i] is None:
+                i += 1
+                continue
+            j = i
+            while j < n and filled[j] is not None:
+                j += 1
+            stacked = np.stack(filled[i:j], axis=0)
+            lifts = corner_lift_series(stacked, strength=self.strength, fps=self.fps, causal=False)
+            ease_n = max(1, int(round(EASE_MS * self.fps / 1000.0)))
+            for k in range(j - i):
+                gain = 1.0
+                if i > 0 and filled[i - 1] is None:
+                    gain = min(gain, (k + 1) / float(ease_n))
+                if j < n and filled[j] is None:
+                    gain = min(gain, (j - i - k) / float(ease_n))
+                self._cached_lift[i + k] = lifts[k] * gain
+            i = j
+        self._series_ready = True
 
     def _emit_batch(self, index: int) -> np.ndarray:
         frame = self.frames[index]
         t0 = time.perf_counter()
         try:
-            packed = self._window_landmarks(index)
-            if packed is None:
+            self._prepare_batch_series()
+            landmarks = self._cached_lm[index]
+            if landmarks is None:
                 self.frames_skipped += 1
+                self.lift_trace.append(0.0)
                 self.warp_ms += (time.perf_counter() - t0) * 1000.0
                 self.timed_frames += 1
                 return frame
-            stacked, local = packed
-            lifts = corner_lift_series(stacked, strength=self.strength, fps=self.fps, causal=False)
-            out, lift_px = apply_lift(frame, stacked[local], lifts[local])
+            lifts = self._cached_lift[index]
+            out, lift_px = apply_lift(frame, landmarks, lifts)
+            self.lift_trace.append(float(np.max(lifts)))
             self._note(lift_px, True)
             self.warp_ms += (time.perf_counter() - t0) * 1000.0
             self.timed_frames += 1
@@ -549,12 +647,22 @@ class CornerLiftJob:
     def _live_frame(self, frame: np.ndarray, landmarks: np.ndarray | None) -> np.ndarray:
         t0 = time.perf_counter()
         try:
-            if landmarks is None or self.last_good is None:
+            if landmarks is None:
+                if self.last_good is None or float(np.max(self.last_lifts)) < 0.02 or self.ease <= 0.0:
+                    self.lift_trace.append(0.0)
+                    self.warp_ms += (time.perf_counter() - t0) * 1000.0
+                    return frame
+                use = self.last_lifts * self.ease
+                out, lift_px = apply_lift(frame, self.last_good, use)
+                self.lift_trace.append(float(np.max(use)))
+                self._note(lift_px, True)
+                self.warp_ms += (time.perf_counter() - t0) * 1000.0
+                return out
+            if self.last_good is None:
                 self.warp_ms += (time.perf_counter() - t0) * 1000.0
                 return frame
+            lm = np.asarray(landmarks, dtype=np.float64)
             sig = sigma_frames(LM_SIGMA_MS, self.fps)
-            self.live_lm = causal_smooth_step(self.live_lm, landmarks, sig)
-            lm = self.live_lm
             scale = _scale(lm)
             opening = float(np.linalg.norm(lm[UPPER_INNER] - lm[LOWER_INNER]))
             o0 = OPEN_FULL_PX * scale
@@ -565,19 +673,29 @@ class CornerLiftJob:
             weight = float(np.clip((opening - BASE_OP_PX * scale) / max(BASE_RAMP_PX * scale, 1e-6), 0.0, 1.0))
             win = sigma_frames(CORNER_WIN_MS, self.fps)
             alpha = 1.0 - math.exp(-1.0 / max(win, 1e-3))
+            fast = 1.0 - math.exp(-1.0 / max(sigma_frames(LIVE_BASE_MS, self.fps), 1e-3))
             lifts = np.zeros(2, dtype=np.float64)
             cap = CORNER_MAX_PX * scale
             for side, idx in enumerate((LEFT_CORNER, RIGHT_CORNER)):
                 cy = float(lm[idx, 1] - lm[NOSE, 1])
-                self.live_base_num[side] = (1.0 - alpha) * self.live_base_num[side] + alpha * cy * weight
+                if not self.live_base_ready:
+                    self.live_base[side] = cy
+                elif weight > 0.05:
+                    self.live_base[side] = (1.0 - fast) * self.live_base[side] + fast * cy
                 self.live_base_den[side] = (1.0 - alpha) * self.live_base_den[side] + alpha * weight
-                base = self.live_base_num[side] / max(self.live_base_den[side], 1e-3)
-                raw = min(max(cy - base, 0.0) * self.strength * cw, cap)
+                den = self.live_base_den[side]
+                base = float(self.live_base[side])
+                conf = float(np.clip((den - CONF_ZERO_DEN) / (CONF_FULL_DEN - CONF_ZERO_DEN), 0.0, 1.0))
+                conf = conf * conf * (3.0 - 2.0 * conf)
+                raw = min(max(cy - base, 0.0) * self.strength * cw * conf, cap)
                 lifts[side] = raw
+            self.live_base_ready = True
             lift_sig = sigma_frames(LIFT_SIGMA_MS, self.fps)
             self.live_lift = causal_smooth_step(self.live_lift, lifts, lift_sig)
             use = np.clip(self.live_lift, 0.0, cap) * self.ease
+            self.last_lifts = use.copy()
             out, lift_px = apply_lift(frame, lm, use)
+            self.lift_trace.append(float(np.max(use)))
             self._note(lift_px, True)
             self.warp_ms += (time.perf_counter() - t0) * 1000.0
             return out

@@ -69,7 +69,21 @@ class CornerLiftTests(unittest.TestCase):
         out = JOB.push(frame)
         self.assertEqual(len(out), 1)
         np.testing.assert_array_equal(out[0], frame)
-        self.assertNotIn("mediapipe", sys.modules)
+        import subprocess
+
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, %r); import ditto_corner_lift as m; "
+                "m.JOB.configure(0.0, mode='batch'); m.JOB.push(__import__('numpy').zeros((8,8,3), dtype='uint8')); "
+                "assert 'mediapipe' not in sys.modules" % str(SRC),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
         with self.assertRaises(ValueError):
             parse_corner_lift({"ditto_corner_lift": 1.4})
         with self.assertRaises(ValueError):
@@ -168,6 +182,124 @@ class CornerLiftTests(unittest.TestCase):
         # Compare the closed tail, after the same 0.35 s close.
         self.assertGreater(float(lift48[-1, 0]), 0.3)
         self.assertAlmostEqual(float(lift48[-1, 0]), float(lift25[-1, 0]), delta=0.35)
+
+
+def _load_track():
+    import json
+
+    data = json.loads((ROOT / "tests" / "fixtures" / "v18_mouth_track.json").read_text())
+    ids = data["ids"]
+    xy = np.asarray(data["xy"], dtype=np.float64)
+    landmarks = np.zeros((xy.shape[0], 468, 2), dtype=np.float64)
+    for j, idx in enumerate(ids):
+        landmarks[:, idx] = xy[:, j]
+    expected = np.asarray(data["expected_lift"], dtype=np.float64)
+    return landmarks, expected, float(data["fps"])
+
+
+def _max_step(values) -> float:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size < 2:
+        return 0.0
+    return float(np.max(np.abs(np.diff(arr))))
+
+
+class CornerLiftReviewTests(unittest.TestCase):
+    def tearDown(self):
+        JOB.reset()
+
+    def test_track_batch_matches_expected_lift(self):
+        landmarks, expected, fps = _load_track()
+        got = corner_lift_series(landmarks, strength=0.7, fps=fps, causal=False)
+        self.assertLess(float(np.abs(got - expected).mean()), 0.01)
+        self.assertLess(float(np.abs(got - expected).max()), 0.05)
+
+    def test_silent_start_and_live_idle_have_zero_lift(self):
+        landmarks, _expected, _fps = _load_track()
+        opening = np.linalg.norm(landmarks[:, 13] - landmarks[:, 14], axis=1)
+        closed = landmarks[int(np.argmin(opening)) : int(np.argmin(opening)) + 1]
+        silent = np.repeat(closed, 80, axis=0)
+        batch = corner_lift_series(silent, strength=0.7, fps=25, causal=False)
+        live = corner_lift_series(silent, strength=0.7, fps=25, causal=True)
+        np.testing.assert_array_equal(batch, 0.0)
+        np.testing.assert_array_equal(live, 0.0)
+        JOB.configure(0.7, mode="live", fps=25)
+        frame = _frame()
+        for _ in range(12):
+            out = JOB.push(frame, closed[0])[0]
+            np.testing.assert_array_equal(out, frame)
+        self.assertEqual(JOB.lift_max, 0.0)
+
+    def test_long_pause_fades_in_batch_and_live(self):
+        landmarks, _expected, _fps = _load_track()
+        speech = landmarks[::2]
+        opening = np.linalg.norm(speech[:, 13] - speech[:, 14], axis=1)
+        closed = speech[int(np.argmin(opening)) : int(np.argmin(opening)) + 1]
+        track = np.concatenate([speech, np.repeat(closed, 8 * 25, axis=0)], axis=0)
+        n = len(speech)
+        batch = corner_lift_series(track, strength=0.7, fps=25, causal=False)[:, 0]
+        live = corner_lift_series(track, strength=0.7, fps=25, causal=True)[:, 0]
+        self.assertGreater(float(batch[n + int(1.5 * 25)]), 0.4)
+        self.assertGreater(float(live[n + int(1.5 * 25)]), 0.4)
+        self.assertLess(float(batch[n + int(3.0 * 25)]), 0.05)
+        self.assertLess(float(live[-1]), 0.05)
+        self.assertLess(_max_step(batch), 1.0)
+        self.assertLess(_max_step(live), 1.0)
+
+    def test_one_missed_frame_does_not_drop_the_window(self):
+        landmarks, _expected, _fps = _load_track()
+        speech = landmarks[::2][:40]
+        JOB.configure(0.7, mode="batch", fps=25)
+        frame = _frame()
+        for i, lm in enumerate(speech):
+            JOB.push(frame, None if i == 12 else lm)
+        out = JOB.flush()
+        self.assertEqual(len(out), len(speech))
+        self.assertEqual(JOB.frames_skipped, 0)
+        self.assertLess(_max_step(JOB.lift_trace), 1.0)
+
+    def test_long_gap_passes_through_and_eases(self):
+        landmarks, _expected, _fps = _load_track()
+        speech = landmarks[::2][:30]
+        JOB.configure(0.7, mode="batch", fps=25)
+        frame = _frame()
+        for i, lm in enumerate(speech):
+            JOB.push(frame, None if 10 <= i < 20 else lm)
+        out = JOB.flush()
+        self.assertEqual(len(out), len(speech))
+        self.assertGreaterEqual(JOB.frames_skipped, 8)
+        np.testing.assert_array_equal(out[14], frame)
+        self.assertLess(_max_step(JOB.lift_trace), 1.0)
+
+    def test_jump_recovers_on_the_new_position(self):
+        base = _landmarks(opening=12.0, corner_drop=0.0)
+        moved = base.copy()
+        moved[:, 0] += 40.0
+        JOB.configure(0.7, mode="live", fps=25)
+        frame = _frame()
+        for _ in range(4):
+            JOB.push(frame, base)
+        JOB.push(frame, moved)
+        self.assertEqual(JOB.frames_skipped, 1)
+        JOB.push(frame, moved)
+        self.assertIsNotNone(JOB.prev_landmarks)
+        np.testing.assert_allclose(JOB.prev_landmarks[61], moved[61])
+        self.assertLess(_max_step(JOB.lift_trace), 1.0)
+
+    def test_live_miss_eases_instead_of_dropping(self):
+        JOB.configure(0.7, mode="live", fps=25)
+        frame = _frame()
+        for _ in range(6):
+            JOB.push(frame, _landmarks(opening=12.0, corner_drop=0.0))
+        for drop in (1.0, 2.0, 3.0, 4.0, 4.0, 4.0):
+            JOB.push(frame, _landmarks(opening=1.0, corner_drop=drop))
+        before = JOB.lift_trace[-1]
+        JOB.push(frame, None)
+        after = JOB.lift_trace[-1]
+        self.assertGreater(before, 0.05)
+        self.assertGreater(after, 0.0)
+        self.assertLess(after, before)
+        self.assertLess(_max_step(JOB.lift_trace), 1.0)
 
 
 if __name__ == "__main__":
