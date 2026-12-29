@@ -37,6 +37,9 @@ PAUSE_ATTACK_KEY = "ditto_pause_attack_ms"
 PAUSE_RELEASE_KEY = "ditto_pause_release_ms"
 PAUSE_MIN_KEY = "ditto_pause_min_ms"
 CLOSED_IMAGE_KEY = "ditto_closed_mouth_image_base64"
+LOWER_LIP_RAISE_KEY = "ditto_lower_lip_raise"
+LOWER_LIP_KEYPOINTS_KEY = "ditto_lower_lip_keypoints"
+DEFAULT_LOWER_LIP_KEYPOINTS = (17,)
 
 DEFAULT_PAUSE_ATTACK_MS = 80.0
 DEFAULT_PAUSE_RELEASE_MS = 60.0
@@ -56,6 +59,8 @@ MOUTH_KEYS = (
     PAUSE_RELEASE_KEY,
     PAUSE_MIN_KEY,
     CLOSED_IMAGE_KEY,
+    LOWER_LIP_RAISE_KEY,
+    LOWER_LIP_KEYPOINTS_KEY,
 )
 
 
@@ -81,6 +86,39 @@ def _require_range(key: str, value: float, lo: float, hi: float) -> float:
     return value
 
 
+def _parse_lower_lip_keypoints(inp: dict) -> list[int]:
+    if not _present(inp, LOWER_LIP_KEYPOINTS_KEY):
+        return list(DEFAULT_LOWER_LIP_KEYPOINTS)
+    raw = inp.get(LOWER_LIP_KEYPOINTS_KEY)
+    if isinstance(raw, str):
+        parts = [p for p in raw.replace(" ", ",").split(",") if p]
+        raw = parts
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise ValueError(
+            f"{LOWER_LIP_KEYPOINTS_KEY} must be a non-empty list of lip keypoints "
+            f"{list(DITTO_LIP_KEYPOINT_INDICES)}; got {inp.get(LOWER_LIP_KEYPOINTS_KEY)!r}"
+        )
+    allowed = set(DITTO_LIP_KEYPOINT_INDICES)
+    out: list[int] = []
+    for item in raw:
+        try:
+            idx = int(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{LOWER_LIP_KEYPOINTS_KEY} must contain integers; got {item!r}"
+            ) from exc
+        if idx not in allowed:
+            raise ValueError(
+                f"{LOWER_LIP_KEYPOINTS_KEY} values must be in {list(DITTO_LIP_KEYPOINT_INDICES)}; "
+                f"got {idx}"
+            )
+        if idx not in out:
+            out.append(idx)
+    return out
+
+
 def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
     """Validate optional mouth keys. Missing keys stay inactive."""
     inp = inp or {}
@@ -104,6 +142,10 @@ def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
     if image is not None and image != "" and not isinstance(image, str):
         raise ValueError(f"{CLOSED_IMAGE_KEY} must be a base64 string")
     image_s = str(image) if isinstance(image, str) and image else None
+    lower_raise = _finite_float(inp, LOWER_LIP_RAISE_KEY, None)
+    if lower_raise is not None:
+        lower_raise = _require_range(LOWER_LIP_RAISE_KEY, lower_raise, 0.0, 1.0)
+    lower_kps = _parse_lower_lip_keypoints(inp)
     settings = {
         OPEN_SCALE_KEY: 1.0 if open_scale is None else float(open_scale),
         OPEN_CAP_KEY: None if open_cap is None else float(open_cap),
@@ -112,10 +154,14 @@ def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
         PAUSE_RELEASE_KEY: float(release),
         PAUSE_MIN_KEY: float(min_pause),
         CLOSED_IMAGE_KEY: image_s,
+        LOWER_LIP_RAISE_KEY: 0.0 if lower_raise is None else float(lower_raise),
+        LOWER_LIP_KEYPOINTS_KEY: lower_kps,
         "open_scale_set": open_scale is not None,
         "open_cap_set": open_cap is not None,
         "pause_close_set": pause_close is not None,
         "closed_image_set": image_s is not None,
+        "lower_lip_raise_set": lower_raise is not None,
+        "lower_lip_keypoints_set": _present(inp, LOWER_LIP_KEYPOINTS_KEY),
     }
     settings["requested"] = mouth_requested(settings)
     settings["any_key_set"] = any(_present(inp, key) for key in MOUTH_KEYS)
@@ -129,6 +175,8 @@ def mouth_requested(settings: dict[str, Any] | None) -> bool:
     if settings.get(OPEN_CAP_KEY) is not None:
         return True
     if settings.get("open_scale_set") and float(settings.get(OPEN_SCALE_KEY, 1.0)) < 1.0 - 1e-9:
+        return True
+    if float(settings.get(LOWER_LIP_RAISE_KEY) or 0.0) > 1e-9:
         return True
     return False
 
@@ -252,6 +300,41 @@ def _cap_lip_vertical_span(kps: np.ndarray, closed: np.ndarray, cap: float) -> N
     kps[lip, 1] = (target + best * (current - target)).astype(np.float32)
 
 
+def _mouth_open_relative_to_closed(frame: np.ndarray, closed: np.ndarray) -> bool:
+    lip = list(DITTO_LIP_KEYPOINT_INDICES)
+    current = frame[lip, 1].astype(np.float64, copy=False)
+    target = closed[lip, 1].astype(np.float64, copy=False)
+    return float(current.max() - current.min()) > float(target.max() - target.min()) + 1e-8
+
+
+def _raise_lower_lip_y(
+    frame: np.ndarray,
+    closed: np.ndarray,
+    keypoints: list[int] | tuple[int, ...],
+    raise_amount: float,
+) -> float:
+    """Move selected lip Y values toward closed. Returns the raise actually used."""
+    amount = float(np.clip(raise_amount, 0.0, 1.0))
+    if amount <= 1e-12 or not keypoints:
+        return 0.0
+    if not _mouth_open_relative_to_closed(frame, closed):
+        return 0.0
+    moved = False
+    for idx in keypoints:
+        y = float(frame[idx, 1])
+        closed_y = float(closed[idx, 1])
+        new_y = y + amount * (closed_y - y)
+        # Stay on the closed side of the original value and never cross closed_y.
+        if closed_y >= y:
+            new_y = min(max(new_y, y), closed_y)
+        else:
+            new_y = max(min(new_y, y), closed_y)
+        if abs(new_y - y) > 1e-12:
+            moved = True
+        frame[idx, 1] = np.float32(new_y)
+    return amount if moved else 0.0
+
+
 def apply_mouth_controls(
     exp: Any,
     closed_exp: Any,
@@ -259,11 +342,16 @@ def apply_mouth_controls(
     open_scale: float = 1.0,
     open_cap: float | None = None,
     pause_weight: float = 0.0,
+    lower_lip_raise: float = 0.0,
+    lower_lip_keypoints: list[int] | tuple[int, ...] | None = None,
+    applied_raise: list[float] | None = None,
 ) -> np.ndarray:
     """Return a copy of `exp` with lip opening reduced and optional pause close.
 
     Non-lip keypoints, lip X during speech, and the source warp geometry are
     left unchanged. `pause_weight` blends all three lip axes toward `closed_exp`.
+    Lower-lip raise runs after scale/cap and before pause close, and is scaled
+    by `(1 - pause_weight)`.
     """
     out = copy_exp_with_shape(exp)
     kps = out.reshape(-1, DITTO_NUM_KEYPOINTS, 3)
@@ -280,6 +368,13 @@ def apply_mouth_controls(
     if open_cap is not None:
         _cap_lip_vertical_span(frame, closed, float(open_cap))
     weight = float(np.clip(pause_weight, 0.0, 1.0))
+    raise_used = 0.0
+    raise_req = float(np.clip(lower_lip_raise, 0.0, 1.0))
+    if raise_req > 1e-12:
+        kps_sel = list(DEFAULT_LOWER_LIP_KEYPOINTS if lower_lip_keypoints is None else lower_lip_keypoints)
+        raise_used = _raise_lower_lip_y(frame, closed, kps_sel, raise_req * (1.0 - weight))
+    if applied_raise is not None:
+        applied_raise.append(raise_used)
     if weight > 1e-12:
         lip = list(DITTO_LIP_KEYPOINT_INDICES)
         frame[lip, :] = (1.0 - weight) * frame[lip, :] + weight * closed[lip, :]
@@ -301,6 +396,10 @@ def mouth_metrics(settings: dict[str, Any], weights: np.ndarray | None, closed_s
         PAUSE_ATTACK_KEY: float(settings[PAUSE_ATTACK_KEY]),
         PAUSE_RELEASE_KEY: float(settings[PAUSE_RELEASE_KEY]),
         PAUSE_MIN_KEY: float(settings[PAUSE_MIN_KEY]),
+        LOWER_LIP_RAISE_KEY: float(settings.get(LOWER_LIP_RAISE_KEY) or 0.0),
+        LOWER_LIP_KEYPOINTS_KEY: list(settings.get(LOWER_LIP_KEYPOINTS_KEY) or DEFAULT_LOWER_LIP_KEYPOINTS),
+        "lower_lip_raise_mean": 0.0,
+        "lower_lip_raise_max": 0.0,
         "closed_pose_source": closed_source,
         "pause_close_mean": round(float(weights.mean()), 4),
         "pause_close_max": round(float(weights.max()), 4),
@@ -324,6 +423,7 @@ class MouthJobState:
         self.closed_source: str | None = None
         self.frame_idx = 0
         self.source_info_id: int | None = None
+        self.applied_raises: list[float] = []
 
     def configure(
         self,
@@ -337,6 +437,7 @@ class MouthJobState:
         self.closed_exp = copy_exp_with_shape(closed_exp)
         self.weights = np.asarray(weights, dtype=np.float32).reshape(-1)
         self.closed_source = closed_source
+        self.applied_raises = []
 
     def weight_for_frame(self, frame_idx: int) -> float:
         if self.weights is None or self.weights.size == 0:
@@ -354,13 +455,28 @@ class MouthJobState:
         exp = x_d_info.get("exp")
         if exp is None:
             return
+        applied: list[float] = []
         x_d_info["exp"] = apply_mouth_controls(
             exp,
             self.closed_exp,
             open_scale=float(self.settings[OPEN_SCALE_KEY]),
             open_cap=self.settings[OPEN_CAP_KEY],
             pause_weight=self.weight_for_frame(frame_idx),
+            lower_lip_raise=float(self.settings.get(LOWER_LIP_RAISE_KEY) or 0.0),
+            lower_lip_keypoints=self.settings.get(LOWER_LIP_KEYPOINTS_KEY),
+            applied_raise=applied,
         )
+        if applied:
+            self.applied_raises.append(float(applied[-1]))
+
+    def raise_stats(self) -> dict[str, float]:
+        if not self.applied_raises:
+            return {"lower_lip_raise_mean": 0.0, "lower_lip_raise_max": 0.0}
+        arr = np.asarray(self.applied_raises, dtype=np.float64)
+        return {
+            "lower_lip_raise_mean": round(float(arr.mean()), 4),
+            "lower_lip_raise_max": round(float(arr.max()), 4),
+        }
 
 
 JOB = MouthJobState()

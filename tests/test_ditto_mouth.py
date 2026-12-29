@@ -229,5 +229,127 @@ class PauseClosureTests(unittest.TestCase):
         self.assertLess(float(gate[10:].mean()), 0.3)
 
 
+class LowerLipRaiseTests(unittest.TestCase):
+    def _open_and_closed(self):
+        driving = _set_lips(
+            _exp(0.25),
+            x_span=0.10,
+            y_values=[-0.04, -0.02, -0.03, 0.06, 0.01, -0.01],
+            z=0.02,
+        )
+        closed = _set_lips(
+            _exp(0.0),
+            x_span=0.06,
+            y_values=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            z=0.0,
+        )
+        return driving, closed
+
+    def test_default_raise_matches_previous_mouth_controls(self):
+        driving, closed = self._open_and_closed()
+        baseline = apply_mouth_controls(driving, closed, open_scale=0.8, open_cap=0.05, pause_weight=0.2)
+        with_default = apply_mouth_controls(
+            driving,
+            closed,
+            open_scale=0.8,
+            open_cap=0.05,
+            pause_weight=0.2,
+            lower_lip_raise=0.0,
+        )
+        np.testing.assert_array_equal(with_default, baseline)
+        settings = parse_mouth_settings({})
+        self.assertEqual(settings["ditto_lower_lip_raise"], 0.0)
+        self.assertEqual(settings["ditto_lower_lip_keypoints"], [17])
+        self.assertFalse(settings["requested"])
+
+    def test_only_chosen_keypoint_y_changes(self):
+        driving, closed = self._open_and_closed()
+        out = apply_mouth_controls(
+            driving,
+            closed,
+            lower_lip_raise=0.5,
+            lower_lip_keypoints=[17],
+        )
+        src = driving.reshape(21, 3)
+        got = out.reshape(21, 3)
+        self.assertNotAlmostEqual(float(got[17, 1]), float(src[17, 1]))
+        np.testing.assert_array_equal(got[17, [0, 2]], src[17, [0, 2]])
+        for idx in range(21):
+            if idx == 17:
+                continue
+            np.testing.assert_array_equal(got[idx], src[idx])
+
+    def test_full_pause_weight_leaves_pause_close_unchanged(self):
+        driving, closed = self._open_and_closed()
+        paused = apply_mouth_controls(driving, closed, pause_weight=1.0, lower_lip_raise=0.0)
+        raised = apply_mouth_controls(driving, closed, pause_weight=1.0, lower_lip_raise=1.0)
+        np.testing.assert_array_equal(raised, paused)
+
+    def test_raise_never_passes_closed_y(self):
+        driving, closed = self._open_and_closed()
+        out = apply_mouth_controls(driving, closed, lower_lip_raise=1.0, lower_lip_keypoints=[17])
+        closed_y = float(closed.reshape(21, 3)[17, 1])
+        open_y = float(driving.reshape(21, 3)[17, 1])
+        got_y = float(out.reshape(21, 3)[17, 1])
+        self.assertAlmostEqual(got_y, closed_y, places=6)
+        lo, hi = sorted((open_y, closed_y))
+        self.assertGreaterEqual(got_y, lo - 1e-6)
+        self.assertLessEqual(got_y, hi + 1e-6)
+
+        already_closed = closed.copy()
+        same = apply_mouth_controls(already_closed, closed, lower_lip_raise=1.0)
+        np.testing.assert_array_equal(same, already_closed)
+
+    def test_raise_is_smooth_as_pause_weight_eases(self):
+        driving, closed = self._open_and_closed()
+        wav = np.concatenate([_tone(12), _silence(20), _tone(12)])
+        weights = pause_close_weights(
+            wav,
+            44,
+            strength=1.0,
+            attack_ms=80,
+            release_ms=80,
+            min_pause_ms=120,
+        )
+        ys = []
+        applied = []
+        for weight in weights:
+            bucket: list[float] = []
+            frame = apply_mouth_controls(
+                driving,
+                closed,
+                pause_weight=float(weight),
+                lower_lip_raise=0.8,
+                applied_raise=bucket,
+            )
+            ys.append(float(frame.reshape(21, 3)[17, 1]))
+            applied.append(bucket[-1])
+        y_steps = np.abs(np.diff(np.asarray(ys, dtype=np.float64)))
+        raise_steps = np.abs(np.diff(np.asarray(applied, dtype=np.float64)))
+        self.assertLessEqual(float(y_steps.max()), 0.04)
+        self.assertLessEqual(float(raise_steps.max()), 0.55)
+        self.assertGreater(max(applied), 0.5)
+        self.assertEqual(min(applied), 0.0)
+
+    def test_lower_lip_input_validation(self):
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lower_lip_raise": 1.2})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lower_lip_raise": -0.01})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lower_lip_raise": "up"})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lower_lip_keypoints": [17, 3]})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lower_lip_keypoints": []})
+        with self.assertRaises(ValueError):
+            JobInput.from_mapping({"source_image_base64": "BBBB", "ditto_lower_lip_raise": 2})
+        settings = parse_mouth_settings(
+            {"ditto_lower_lip_raise": 0.4, "ditto_lower_lip_keypoints": [17, 19]}
+        )
+        self.assertTrue(settings["requested"])
+        self.assertEqual(settings["ditto_lower_lip_keypoints"], [17, 19])
+
+
 if __name__ == "__main__":
     unittest.main()

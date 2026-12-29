@@ -1058,9 +1058,11 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     run_ms = int((time.perf_counter() - t_run) * 1000)
 
     t_close = time.perf_counter()
+    mouth_raise_stats = MOUTH_JOB.raise_stats()
     try:
         sdk.close()
     finally:
+        mouth_raise_stats = MOUTH_JOB.raise_stats()
         _reset_neutral_lip_job_state()
         _reset_mouth_job_state()
     close_ms = int((time.perf_counter() - t_close) * 1000)
@@ -1097,7 +1099,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         "source_kind": "video" if _source_is_video(face) else "image",
         "neutralize_source_lips": bool(neutralize_lips),
         **({"ditto_smile": smile_info} if smile_info else {}),
-        **({"ditto_mouth": mouth_info} if mouth_info else {}),
+        **({"ditto_mouth": {**mouth_info, **mouth_raise_stats}} if mouth_info else {}),
     }
 
 
@@ -1324,6 +1326,7 @@ def handle_live(inp: dict):
         except Exception:
             pass
         finally:
+            mouth_raise_stats = MOUTH_JOB.raise_stats()
             _reset_neutral_lip_job_state()
             _reset_mouth_job_state()
         done = {
@@ -1343,6 +1346,7 @@ def handle_live(inp: dict):
             },
         }
         if mouth_info:
+            mouth_info = {**mouth_info, **mouth_raise_stats}
             done["ditto_mouth"] = mouth_info
             done["telemetry"]["ditto_mouth"] = mouth_info
         yield done
