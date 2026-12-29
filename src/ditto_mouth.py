@@ -12,6 +12,7 @@ reference image supplies that pose when the source never closes its mouth.
 """
 from __future__ import annotations
 
+import json
 import math
 from typing import Any
 
@@ -44,6 +45,22 @@ LIP_SMOOTH_KEY = "ditto_lip_smooth"
 LIP_SMOOTH_LOOKAHEAD_KEY = "ditto_lip_smooth_lookahead"
 DEFAULT_LIP_SMOOTH_LOOKAHEAD = 3
 LIP_SMOOTH_LOOKAHEAD_MAX = 12
+CORNER_HOLD_KEY = "ditto_corner_hold"
+CORNER_KEYPOINTS_KEY = "ditto_corner_keypoints"
+CORNER_WINDOW_KEY = "ditto_corner_hold_window_ms"
+DEFAULT_CORNER_KEYPOINTS = (14, 20)
+DEFAULT_CORNER_WINDOW_MS = 800.0
+LIP_OFFSETS_KEY = "ditto_lip_offsets"
+# LivePortrait app.py slider maxima, converted by gradio_pipeline.py:
+# X: pouting +/-0.09 is added directly to keypoint 19 X.
+# Y: lip close/open max 120 * 0.001 = 0.12 on keypoint 19 Y.
+# Z: grin max 15 * 0.001 = 0.015 on keypoint 20 Z.
+LIP_OFFSET_LIMITS = (0.09, 0.12, 0.015)
+CORNER_WINDOW_MIN_MS = 40.0
+CORNER_WINDOW_MAX_MS = 4000.0
+# Baseline updates only while pause weight is below this, so a closing pause
+# does not drag the speaking corner position down.
+CORNER_BASELINE_PAUSE_MAX = 0.05
 
 DEFAULT_PAUSE_ATTACK_MS = 80.0
 DEFAULT_PAUSE_RELEASE_MS = 60.0
@@ -67,6 +84,10 @@ MOUTH_KEYS = (
     LOWER_LIP_KEYPOINTS_KEY,
     LIP_SMOOTH_KEY,
     LIP_SMOOTH_LOOKAHEAD_KEY,
+    CORNER_HOLD_KEY,
+    CORNER_KEYPOINTS_KEY,
+    CORNER_WINDOW_KEY,
+    LIP_OFFSETS_KEY,
 )
 
 
@@ -92,10 +113,10 @@ def _require_range(key: str, value: float, lo: float, hi: float) -> float:
     return value
 
 
-def _parse_lower_lip_keypoints(inp: dict) -> list[int]:
-    if not _present(inp, LOWER_LIP_KEYPOINTS_KEY):
-        return list(DEFAULT_LOWER_LIP_KEYPOINTS)
-    raw = inp.get(LOWER_LIP_KEYPOINTS_KEY)
+def _parse_lip_keypoint_list(inp: dict, key: str, default: tuple[int, ...]) -> list[int]:
+    if not _present(inp, key):
+        return list(default)
+    raw = inp.get(key)
     if isinstance(raw, str):
         parts = [p for p in raw.replace(" ", ",").split(",") if p]
         raw = parts
@@ -103,8 +124,8 @@ def _parse_lower_lip_keypoints(inp: dict) -> list[int]:
         raw = [raw]
     if not isinstance(raw, (list, tuple)) or not raw:
         raise ValueError(
-            f"{LOWER_LIP_KEYPOINTS_KEY} must be a non-empty list of lip keypoints "
-            f"{list(DITTO_LIP_KEYPOINT_INDICES)}; got {inp.get(LOWER_LIP_KEYPOINTS_KEY)!r}"
+            f"{key} must be a non-empty list of lip keypoints "
+            f"{list(DITTO_LIP_KEYPOINT_INDICES)}; got {inp.get(key)!r}"
         )
     allowed = set(DITTO_LIP_KEYPOINT_INDICES)
     out: list[int] = []
@@ -112,16 +133,60 @@ def _parse_lower_lip_keypoints(inp: dict) -> list[int]:
         try:
             idx = int(item)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"{LOWER_LIP_KEYPOINTS_KEY} must contain integers; got {item!r}"
-            ) from exc
+            raise ValueError(f"{key} must contain integers; got {item!r}") from exc
         if idx not in allowed:
             raise ValueError(
-                f"{LOWER_LIP_KEYPOINTS_KEY} values must be in {list(DITTO_LIP_KEYPOINT_INDICES)}; "
-                f"got {idx}"
+                f"{key} values must be in {list(DITTO_LIP_KEYPOINT_INDICES)}; got {idx}"
             )
         if idx not in out:
             out.append(idx)
+    return out
+
+
+def _parse_lower_lip_keypoints(inp: dict) -> list[int]:
+    return _parse_lip_keypoint_list(inp, LOWER_LIP_KEYPOINTS_KEY, DEFAULT_LOWER_LIP_KEYPOINTS)
+
+
+def _parse_lip_offsets(inp: dict) -> dict[int, list[float]]:
+    if not _present(inp, LIP_OFFSETS_KEY):
+        return {}
+    raw = inp.get(LIP_OFFSETS_KEY)
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{LIP_OFFSETS_KEY} must be a JSON object; got {inp.get(LIP_OFFSETS_KEY)!r}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"{LIP_OFFSETS_KEY} must be a map of lip keypoint to [dx, dy, dz]")
+    allowed = set(DITTO_LIP_KEYPOINT_INDICES)
+    out: dict[int, list[float]] = {}
+    for key, value in raw.items():
+        try:
+            idx = int(key)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{LIP_OFFSETS_KEY} keys must be lip keypoint indices; got {key!r}") from exc
+        if idx not in allowed:
+            raise ValueError(
+                f"{LIP_OFFSETS_KEY} keys must be in {list(DITTO_LIP_KEYPOINT_INDICES)}; got {idx}"
+            )
+        if not isinstance(value, (list, tuple)) or len(value) != 3:
+            raise ValueError(f"{LIP_OFFSETS_KEY}[{idx}] must be [dx, dy, dz]; got {value!r}")
+        triple: list[float] = []
+        for axis, item in enumerate(value):
+            try:
+                number = float(item)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{LIP_OFFSETS_KEY}[{idx}] must contain finite numbers; got {item!r}") from exc
+            if not math.isfinite(number):
+                raise ValueError(f"{LIP_OFFSETS_KEY}[{idx}] must contain finite numbers; got {item!r}")
+            limit = LIP_OFFSET_LIMITS[axis]
+            if abs(number) > limit + 1e-12:
+                axis_name = "xyz"[axis]
+                raise ValueError(
+                    f"{LIP_OFFSETS_KEY}[{idx}] {axis_name} must be within +/-{limit:g}; got {number}"
+                )
+            triple.append(number)
+        out[idx] = triple
     return out
 
 
@@ -167,6 +232,15 @@ def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
             f"{LIP_SMOOTH_LOOKAHEAD_KEY} must be an integer in 1..{LIP_SMOOTH_LOOKAHEAD_MAX}; "
             f"got {lookahead_i}"
         )
+    corner_hold = _finite_float(inp, CORNER_HOLD_KEY, None)
+    if corner_hold is not None:
+        corner_hold = _require_range(CORNER_HOLD_KEY, corner_hold, 0.0, 1.0)
+    corner_kps = _parse_lip_keypoint_list(inp, CORNER_KEYPOINTS_KEY, DEFAULT_CORNER_KEYPOINTS)
+    corner_window = _finite_float(inp, CORNER_WINDOW_KEY, DEFAULT_CORNER_WINDOW_MS)
+    corner_window = _require_range(
+        CORNER_WINDOW_KEY, float(corner_window), CORNER_WINDOW_MIN_MS, CORNER_WINDOW_MAX_MS
+    )
+    lip_offsets = _parse_lip_offsets(inp)
     settings = {
         OPEN_SCALE_KEY: 1.0 if open_scale is None else float(open_scale),
         OPEN_CAP_KEY: None if open_cap is None else float(open_cap),
@@ -179,6 +253,10 @@ def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
         LOWER_LIP_KEYPOINTS_KEY: lower_kps,
         LIP_SMOOTH_KEY: 0.0 if lip_smooth is None else float(lip_smooth),
         LIP_SMOOTH_LOOKAHEAD_KEY: lookahead_i,
+        CORNER_HOLD_KEY: 0.0 if corner_hold is None else float(corner_hold),
+        CORNER_KEYPOINTS_KEY: corner_kps,
+        CORNER_WINDOW_KEY: float(corner_window),
+        LIP_OFFSETS_KEY: {str(idx): list(vals) for idx, vals in lip_offsets.items()},
         "open_scale_set": open_scale is not None,
         "open_cap_set": open_cap is not None,
         "pause_close_set": pause_close is not None,
@@ -187,6 +265,10 @@ def parse_mouth_settings(inp: dict | None) -> dict[str, Any]:
         "lower_lip_keypoints_set": _present(inp, LOWER_LIP_KEYPOINTS_KEY),
         "lip_smooth_set": lip_smooth is not None,
         "lip_smooth_lookahead_set": _present(inp, LIP_SMOOTH_LOOKAHEAD_KEY),
+        "corner_hold_set": corner_hold is not None,
+        "corner_keypoints_set": _present(inp, CORNER_KEYPOINTS_KEY),
+        "corner_window_set": _present(inp, CORNER_WINDOW_KEY),
+        "lip_offsets_set": _present(inp, LIP_OFFSETS_KEY),
     }
     settings["requested"] = mouth_requested(settings)
     settings["any_key_set"] = any(_present(inp, key) for key in MOUTH_KEYS)
@@ -202,6 +284,11 @@ def mouth_pose_requested(settings: dict[str, Any] | None) -> bool:
     if settings.get("open_scale_set") and float(settings.get(OPEN_SCALE_KEY, 1.0)) < 1.0 - 1e-9:
         return True
     if float(settings.get(LOWER_LIP_RAISE_KEY) or 0.0) > 1e-9:
+        return True
+    if float(settings.get(CORNER_HOLD_KEY) or 0.0) > 1e-9:
+        return True
+    offsets = settings.get(LIP_OFFSETS_KEY) or {}
+    if any(abs(float(v)) > 1e-12 for triple in offsets.values() for v in triple):
         return True
     return False
 
@@ -369,6 +456,60 @@ def _raise_lower_lip_y(
     return amount if moved else 0.0
 
 
+def _mouth_open_amount(frame: np.ndarray, closed: np.ndarray) -> float:
+    """0 when the lip Y span is at the closed pose, easing to 1 as it opens."""
+    span = lip_vertical_span(frame)
+    closed_span = lip_vertical_span(closed)
+    excess = span - closed_span
+    if excess <= 1e-8:
+        return 0.0
+    ref = max(closed_span, 0.01)
+    return _cosine_ease(min(1.0, excess / ref))
+
+
+def _apply_lip_offsets(
+    frame: np.ndarray,
+    closed: np.ndarray,
+    offsets: dict[int, list[float]] | dict[str, list[float]] | None,
+    pause_weight: float,
+) -> float:
+    """Add speech offsets. Returns the largest absolute component applied."""
+    if not offsets:
+        return 0.0
+    openness = _mouth_open_amount(frame, closed)
+    scale = openness * (1.0 - float(np.clip(pause_weight, 0.0, 1.0)))
+    if scale <= 1e-12:
+        return 0.0
+    applied = 0.0
+    for key, triple in offsets.items():
+        idx = int(key)
+        delta = np.asarray(triple, dtype=np.float32) * np.float32(scale)
+        frame[idx, :] = frame[idx, :] + delta
+        applied = max(applied, float(np.max(np.abs(delta))))
+    return applied
+
+
+class CornerHoldState:
+    """Causal per-keypoint Y baseline for corner hold. Reset between jobs."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.baseline: dict[int, float] = {}
+        self.ready = False
+
+    def seed(self, keypoints: list[int], pre_y: dict[int, float]) -> None:
+        self.baseline = {idx: float(pre_y[idx]) for idx in keypoints}
+        self.ready = True
+
+    def update(self, keypoints: list[int], pre_y: dict[int, float], window_ms: float) -> None:
+        alpha = 1.0 - math.exp(-FRAME_MS / max(float(window_ms), FRAME_MS))
+        for idx in keypoints:
+            prev = self.baseline.get(idx, float(pre_y[idx]))
+            self.baseline[idx] = (1.0 - alpha) * prev + alpha * float(pre_y[idx])
+
+
 def apply_mouth_controls(
     exp: Any,
     closed_exp: Any,
@@ -379,13 +520,20 @@ def apply_mouth_controls(
     lower_lip_raise: float = 0.0,
     lower_lip_keypoints: list[int] | tuple[int, ...] | None = None,
     applied_raise: list[float] | None = None,
+    lip_offsets: dict | None = None,
+    applied_offset: list[float] | None = None,
+    corner_hold: float = 0.0,
+    corner_keypoints: list[int] | tuple[int, ...] | None = None,
+    corner_window_ms: float = DEFAULT_CORNER_WINDOW_MS,
+    corner_state: CornerHoldState | None = None,
+    applied_corner: list[float] | None = None,
 ) -> np.ndarray:
     """Return a copy of `exp` with lip opening reduced and optional pause close.
 
     Non-lip keypoints, lip X during speech, and the source warp geometry are
     left unchanged. `pause_weight` blends all three lip axes toward `closed_exp`.
-    Lower-lip raise runs after scale/cap and before pause close, and is scaled
-    by `(1 - pause_weight)`.
+    Order: open scale, open cap, lower-lip raise, lip offsets, corner hold,
+    then pause close. Lower-lip raise and offsets are scaled by `(1 - pause_weight)`.
     """
     out = copy_exp_with_shape(exp)
     kps = out.reshape(-1, DITTO_NUM_KEYPOINTS, 3)
@@ -396,6 +544,9 @@ def apply_mouth_controls(
         squeeze = False
     closed = _closed_lip_keypoints(closed_exp)
     frame = kps[0]
+    hold = float(np.clip(corner_hold, 0.0, 1.0))
+    corners = list(DEFAULT_CORNER_KEYPOINTS if corner_keypoints is None else corner_keypoints)
+    pre_y = {idx: float(frame[idx, 1]) for idx in corners} if hold > 1e-12 else {}
     scale = float(np.clip(open_scale, 0.0, 1.0))
     if scale < 1.0 - 1e-12:
         _scale_lip_axis_toward(frame, closed, 1, scale)
@@ -409,9 +560,38 @@ def apply_mouth_controls(
         raise_used = _raise_lower_lip_y(frame, closed, kps_sel, raise_req * (1.0 - weight))
     if applied_raise is not None:
         applied_raise.append(raise_used)
+    offset_used = _apply_lip_offsets(frame, closed, lip_offsets, weight)
+    if applied_offset is not None:
+        applied_offset.append(offset_used)
+    corner_used = 0.0
+    if hold > 1e-12 and corner_state is not None and corners:
+        if not corner_state.ready:
+            # First frame seeds the baseline and applies no pull, so the output
+            # matches the pre-hold controls.
+            corner_state.seed(corners, pre_y)
+        else:
+            if weight < CORNER_BASELINE_PAUSE_MAX:
+                corner_state.update(corners, pre_y, corner_window_ms)
+            pull = hold * (1.0 - weight)
+            if pull > 1e-12:
+                for idx in corners:
+                    y = float(frame[idx, 1])
+                    new_y = y + pull * (corner_state.baseline[idx] - y)
+                    corner_used = max(corner_used, abs(new_y - y))
+                    frame[idx, 1] = np.float32(new_y)
     if weight > 1e-12:
         lip = list(DITTO_LIP_KEYPOINT_INDICES)
+        pre_close_y = {idx: float(frame[idx, 1]) for idx in corners} if hold > 1e-12 else {}
         frame[lip, :] = (1.0 - weight) * frame[lip, :] + weight * closed[lip, :]
+        if hold > 1e-12 and corner_state is not None and corner_state.ready:
+            for idx in corners:
+                closed_y = float(closed[idx, 1])
+                target = (1.0 - hold) * closed_y + hold * float(corner_state.baseline[idx])
+                new_y = (1.0 - weight) * pre_close_y[idx] + weight * target
+                corner_used = max(corner_used, abs(new_y - float(frame[idx, 1])))
+                frame[idx, 1] = np.float32(new_y)
+    if applied_corner is not None:
+        applied_corner.append(corner_used)
     if squeeze:
         return out.reshape(DITTO_NUM_KEYPOINTS, 3)
     return out.reshape(np.asarray(exp).shape)
@@ -446,6 +626,14 @@ def mouth_metrics(settings: dict[str, Any], weights: np.ndarray | None, closed_s
         "lip_step_max_after": 0.0,
         "lip_smooth_mode": None,
         "lip_smooth_latency_ms": 0,
+        CORNER_HOLD_KEY: float(settings.get(CORNER_HOLD_KEY) or 0.0),
+        CORNER_KEYPOINTS_KEY: list(settings.get(CORNER_KEYPOINTS_KEY) or DEFAULT_CORNER_KEYPOINTS),
+        CORNER_WINDOW_KEY: float(settings.get(CORNER_WINDOW_KEY) or DEFAULT_CORNER_WINDOW_MS),
+        LIP_OFFSETS_KEY: dict(settings.get(LIP_OFFSETS_KEY) or {}),
+        "corner_correction_mean": 0.0,
+        "corner_correction_max": 0.0,
+        "lip_offset_mean": 0.0,
+        "lip_offset_max": 0.0,
     }
 
 
@@ -464,6 +652,9 @@ class MouthJobState:
         self.frame_idx = 0
         self.source_info_id: int | None = None
         self.applied_raises: list[float] = []
+        self.applied_corners: list[float] = []
+        self.applied_offsets: list[float] = []
+        self.corner_state = CornerHoldState()
         self.smooth_enabled = False
         self.smooth_mode = "batch"
         self.lips_presmoothed = False
@@ -484,6 +675,9 @@ class MouthJobState:
         self.weights = np.asarray(weights, dtype=np.float32).reshape(-1)
         self.closed_source = closed_source
         self.applied_raises = []
+        self.applied_corners = []
+        self.applied_offsets = []
+        self.corner_state.reset()
         self.smooth_enabled = lip_smooth_requested(settings)
         self.lips_presmoothed = False
         self.lip_step_max_before = 0.0
@@ -511,6 +705,8 @@ class MouthJobState:
         if exp is None:
             return
         applied: list[float] = []
+        applied_corner: list[float] = []
+        applied_offset: list[float] = []
         x_d_info["exp"] = apply_mouth_controls(
             exp,
             self.closed_exp,
@@ -520,18 +716,37 @@ class MouthJobState:
             lower_lip_raise=float(self.settings.get(LOWER_LIP_RAISE_KEY) or 0.0),
             lower_lip_keypoints=self.settings.get(LOWER_LIP_KEYPOINTS_KEY),
             applied_raise=applied,
+            lip_offsets=self.settings.get(LIP_OFFSETS_KEY),
+            applied_offset=applied_offset,
+            corner_hold=float(self.settings.get(CORNER_HOLD_KEY) or 0.0),
+            corner_keypoints=self.settings.get(CORNER_KEYPOINTS_KEY),
+            corner_window_ms=float(self.settings.get(CORNER_WINDOW_KEY) or DEFAULT_CORNER_WINDOW_MS),
+            corner_state=self.corner_state,
+            applied_corner=applied_corner,
         )
         if applied:
             self.applied_raises.append(float(applied[-1]))
+        if applied_corner:
+            self.applied_corners.append(float(applied_corner[-1]))
+        if applied_offset:
+            self.applied_offsets.append(float(applied_offset[-1]))
 
     def raise_stats(self) -> dict[str, float]:
         if not self.applied_raises:
-            return {"lower_lip_raise_mean": 0.0, "lower_lip_raise_max": 0.0}
-        arr = np.asarray(self.applied_raises, dtype=np.float64)
-        return {
-            "lower_lip_raise_mean": round(float(arr.mean()), 4),
-            "lower_lip_raise_max": round(float(arr.max()), 4),
-        }
+            raise_stats = {"lower_lip_raise_mean": 0.0, "lower_lip_raise_max": 0.0}
+        else:
+            arr = np.asarray(self.applied_raises, dtype=np.float64)
+            raise_stats = {
+                "lower_lip_raise_mean": round(float(arr.mean()), 4),
+                "lower_lip_raise_max": round(float(arr.max()), 4),
+            }
+        corner = np.asarray(self.applied_corners, dtype=np.float64) if self.applied_corners else None
+        offset = np.asarray(self.applied_offsets, dtype=np.float64) if self.applied_offsets else None
+        raise_stats["corner_correction_mean"] = 0.0 if corner is None else round(float(corner.mean()), 6)
+        raise_stats["corner_correction_max"] = 0.0 if corner is None else round(float(corner.max()), 6)
+        raise_stats["lip_offset_mean"] = 0.0 if offset is None else round(float(offset.mean()), 6)
+        raise_stats["lip_offset_max"] = 0.0 if offset is None else round(float(offset.max()), 6)
+        return raise_stats
 
 
 JOB = MouthJobState()
