@@ -907,5 +907,197 @@ class LiveModeReleaseTests(unittest.TestCase):
         self.assertEqual(got[0], 0)
 
 
+class CornerHoldAndOffsetTests(unittest.TestCase):
+    def _closed(self):
+        return _lip_frame(0.0)
+
+    def _open(self, amount=0.08, corner_y=0.02):
+        exp = _lip_frame(amount)
+        kps = exp.reshape(21, 3)
+        kps[14, 1] = corner_y
+        kps[20, 1] = corner_y
+        kps[14, 0] = -0.04
+        kps[20, 0] = 0.04
+        kps[17, 2] = 0.01
+        return exp
+
+    def test_new_keys_off_match_previous_controls(self):
+        driving = self._open()
+        closed = self._closed()
+        base = apply_mouth_controls(
+            driving, closed, open_scale=0.9, pause_weight=0.4, lower_lip_raise=0.5
+        )
+        same = apply_mouth_controls(
+            driving,
+            closed,
+            open_scale=0.9,
+            pause_weight=0.4,
+            lower_lip_raise=0.5,
+            corner_hold=0.0,
+            lip_offsets={},
+        )
+        np.testing.assert_array_equal(base, same)
+        settings = parse_mouth_settings({})
+        self.assertFalse(settings["requested"])
+        self.assertEqual(settings["ditto_corner_hold"], 0.0)
+        self.assertEqual(settings["ditto_lip_offsets"], {})
+        smoothed = smooth_lip_sequence([base, same], strength=0.0, radius=3)
+        np.testing.assert_array_equal(smoothed[0], base)
+
+    def test_corner_hold_alone_is_requested(self):
+        settings = parse_mouth_settings({"ditto_corner_hold": 0.7})
+        self.assertTrue(settings["requested"])
+        offsets = parse_mouth_settings({"ditto_lip_offsets": {"17": [0.0, 0.01, 0.0]}})
+        self.assertTrue(offsets["requested"])
+        zero = parse_mouth_settings({"ditto_corner_hold": 0.0, "ditto_lip_offsets": {"17": [0, 0, 0]}})
+        self.assertFalse(zero["requested"])
+
+    def test_corner_hold_leaves_other_keypoints_and_axes(self):
+        from ditto_mouth import CornerHoldState
+
+        closed = self._closed()
+        state = CornerHoldState()
+        first = self._open(corner_y=0.03)
+        apply_mouth_controls(first, closed, corner_hold=1.0, corner_state=state)
+        driving = self._open(corner_y=-0.01)
+        out = apply_mouth_controls(driving, closed, corner_hold=1.0, corner_state=state)
+        src = driving.reshape(21, 3)
+        got = out.reshape(21, 3)
+        np.testing.assert_array_equal(got[list(NON_LIP)], src[list(NON_LIP)])
+        for idx in DITTO_LIP_KEYPOINT_INDICES:
+            self.assertEqual(float(got[idx, 0]), float(src[idx, 0]))
+            self.assertEqual(float(got[idx, 2]), float(src[idx, 2]))
+            if idx not in (14, 20):
+                self.assertEqual(float(got[idx, 1]), float(src[idx, 1]))
+        self.assertNotEqual(float(got[14, 1]), float(src[14, 1]))
+
+    def test_non_corner_lips_reach_closed_on_long_pause(self):
+        from ditto_mouth import CornerHoldState
+
+        closed = self._closed()
+        state = CornerHoldState()
+        speaking = self._open(corner_y=0.03)
+        apply_mouth_controls(speaking, closed, pause_weight=0.0, corner_hold=1.0, corner_state=state)
+        paused = apply_mouth_controls(
+            speaking, closed, pause_weight=1.0, corner_hold=1.0, corner_state=state
+        )
+        got = paused.reshape(21, 3)
+        ref = closed.reshape(21, 3)
+        for idx in DITTO_LIP_KEYPOINT_INDICES:
+            if idx in (14, 20):
+                np.testing.assert_allclose(got[idx, [0, 2]], ref[idx, [0, 2]], atol=1e-6)
+                continue
+            np.testing.assert_allclose(got[idx], ref[idx], atol=1e-6)
+
+    def test_corner_y_stays_near_baseline_through_close_and_open(self):
+        from ditto_mouth import CornerHoldState
+
+        closed = self._closed()
+        state = CornerHoldState()
+        baseline_y = 0.03
+        apply_mouth_controls(
+            self._open(corner_y=baseline_y), closed, corner_hold=1.0, corner_state=state
+        )
+        held = []
+        for weight, corner_y in ((0.0, 0.03), (1.0, -0.02), (1.0, -0.02), (0.0, 0.025)):
+            out = apply_mouth_controls(
+                self._open(corner_y=corner_y),
+                closed,
+                pause_weight=weight,
+                corner_hold=1.0,
+                corner_state=state,
+            )
+            held.append(float(out.reshape(21, 3)[14, 1]))
+        for value in held:
+            self.assertLess(abs(value - baseline_y), 0.01)
+
+    def test_first_frame_has_no_corner_jump(self):
+        from ditto_mouth import CornerHoldState
+
+        driving = self._open(corner_y=0.04)
+        closed = self._closed()
+        state = CornerHoldState()
+        plain = apply_mouth_controls(driving, closed, open_scale=0.8)
+        held = apply_mouth_controls(
+            driving, closed, open_scale=0.8, corner_hold=1.0, corner_state=state
+        )
+        np.testing.assert_array_equal(plain, held)
+
+    def test_corner_state_resets_between_jobs(self):
+        import ditto_mouth
+
+        closed = self._closed()
+        settings = parse_mouth_settings({"ditto_corner_hold": 1.0, "ditto_pause_close": 1.0})
+        ditto_mouth.JOB.reset()
+        ditto_mouth.JOB.configure(settings, closed, np.zeros(2, dtype=np.float32), "test")
+        first = {"exp": self._open(corner_y=0.04)}
+        ditto_mouth.JOB.apply_to_driving_info(first, 0)
+        ditto_mouth.JOB.reset()
+        self.assertFalse(ditto_mouth.JOB.corner_state.ready)
+        ditto_mouth.JOB.configure(settings, closed, np.zeros(2, dtype=np.float32), "test")
+        again = {"exp": self._open(corner_y=-0.03)}
+        plain = apply_mouth_controls(again["exp"], closed)
+        ditto_mouth.JOB.apply_to_driving_info(again, 0)
+        np.testing.assert_array_equal(again["exp"], plain)
+        ditto_mouth.JOB.reset()
+
+    def test_batch_and_live_corner_hold_agree(self):
+        from ditto_mouth import CornerHoldState
+
+        closed = self._closed()
+        frames = [self._open(corner_y=0.01 * i) for i in range(6)]
+        weights = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0]
+
+        def run(chunks):
+            state = CornerHoldState()
+            out = []
+            for start, end in chunks:
+                for i in range(start, end):
+                    out.append(
+                        apply_mouth_controls(
+                            frames[i],
+                            closed,
+                            pause_weight=weights[i],
+                            corner_hold=0.8,
+                            corner_window_ms=800,
+                            corner_state=state,
+                        )
+                    )
+            return out
+
+        batch = run([(0, 6)])
+        live = run([(0, 2), (2, 4), (4, 6)])
+        for a, b in zip(batch, live):
+            np.testing.assert_allclose(a, b, atol=0, rtol=0)
+
+    def test_corner_and_offset_validation(self):
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_corner_hold": 1.2})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_corner_hold": 0.5, "ditto_corner_keypoints": [3]})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_corner_hold_window_ms": 10})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lip_offsets": {"3": [0, 0, 0]}})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lip_offsets": {"17": [0.2, 0, 0]}})
+        with self.assertRaises(ValueError):
+            parse_mouth_settings({"ditto_lip_offsets": {"17": [0, float("nan"), 0]}})
+        parsed = parse_mouth_settings({"ditto_lip_offsets": '{"19": [0.01, -0.02, 0.005]}'})
+        self.assertEqual(parsed["ditto_lip_offsets"]["19"], [0.01, -0.02, 0.005])
+
+    def test_offsets_are_zero_when_closed_or_fully_paused(self):
+        closed = self._closed()
+        offsets = {"17": [0.01, 0.02, 0.005]}
+        closed_out = apply_mouth_controls(closed, closed, lip_offsets=offsets, pause_weight=0.0)
+        np.testing.assert_array_equal(closed_out, closed)
+        speaking = self._open()
+        paused = apply_mouth_controls(speaking, closed, lip_offsets=offsets, pause_weight=1.0)
+        plain = apply_mouth_controls(speaking, closed, pause_weight=1.0)
+        np.testing.assert_array_equal(paused, plain)
+        opened = apply_mouth_controls(speaking, closed, lip_offsets=offsets, pause_weight=0.0)
+        self.assertFalse(np.array_equal(opened, speaking))
+
+
 if __name__ == "__main__":
     unittest.main()
