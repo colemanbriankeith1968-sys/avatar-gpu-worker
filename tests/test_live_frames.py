@@ -159,6 +159,83 @@ class LiveFrameDrainTests(unittest.TestCase):
         samples = int(round(15.69 * 16000))
         self.assertEqual(handler.live_expected_frames(samples), 393)
 
+    def _pieces_for_splits(self, splits):
+        chunksize = (3, 5, 2)
+        audio = np.concatenate([np.full(n, i + 1, dtype=np.float32) for i, n in enumerate(splits)])
+        buf = handler._LiveAudioBuffer(chunksize)
+        pieces = []
+        for i, n in enumerate(splits):
+            start = sum(splits[:i])
+            buf.add(audio[start:start + n])
+            pieces.extend(buf.ready(final=i == len(splits) - 1))
+        return pieces, handler.live_audio_pieces(audio, chunksize)
+
+    def test_piece_sequence_matches_across_chunk_splits(self):
+        splits = [
+            [16000 * 4],
+            [16000, 16000, 16000, 16000],
+            [6400, 1280, 9000, 320],
+            [100, 200, 50, 16000],
+        ]
+        for split in splits:
+            got, expect = self._pieces_for_splits(split)
+            self.assertEqual(len(got), len(expect), split)
+            for a, b in zip(got, expect):
+                np.testing.assert_array_equal(a, b)
+
+    def test_sent_frames_are_the_first_expected_at_several_speeds(self):
+        for delay in (0.0, 0.004, 0.02):
+            sdk = _FakeWriterSDK(delay_s=delay, frames_per_chunk=1)
+            frames, done = self._run(sdk, chunks=4, samples=4000)
+            self.assertEqual(done["frames_sent"], min(done["frames_written"], done["frames_expected"]))
+            self.assertEqual([m["seq"] for m in frames], list(range(1, len(frames) + 1)))
+
+    def test_slow_but_progressing_close_completes(self):
+        previous = handler.LIVE_CLOSE_IDLE_S
+        handler.LIVE_CLOSE_IDLE_S = 0.25
+        try:
+            sdk = _FakeWriterSDK(delay_s=0.05, frames_per_chunk=1, burst_on_close=4)
+            _frames, done = self._run(sdk, chunks=1, samples=3200)
+            self.assertNotIn("stalled", done.get("error", ""))
+            self.assertTrue(sdk.closed)
+            self.assertEqual(done["frames_sent"], min(done["frames_written"], done["frames_expected"]))
+        finally:
+            handler.LIVE_CLOSE_IDLE_S = previous
+
+    def test_stall_reports_error_and_blocks_the_next_job(self):
+        previous = handler.LIVE_CLOSE_IDLE_S
+        handler.LIVE_CLOSE_IDLE_S = 0.2
+        started = threading.Event()
+        release = threading.Event()
+
+        class StallSDK(_FakeWriterSDK):
+            def close(self):
+                started.set()
+                release.wait(2)
+                super().close()
+
+        try:
+            sdk = StallSDK(frames_per_chunk=1)
+            handler._STATE["sdk"] = sdk
+            handler._STATE["ready"] = True
+            handler._load_audio_16k = lambda _path: (np.zeros(3200, dtype=np.float32), 16000)
+            messages = list(handler.handle_live({"face_id": "live-test", "audio_chunks": [_wav_b64()]}))
+            done = messages[-1]
+            self.assertIn("stalled", done.get("error", ""))
+            self.assertTrue(done.get("refresh_worker"))
+            self.assertFalse(handler._STATE["ready"])
+            nxt = list(handler.handle_live({"face_id": "live-test", "audio_chunks": [_wav_b64()]}))
+            self.assertTrue(nxt[-1].get("refresh_worker"))
+            self.assertIn("still closing", nxt[-1].get("error", ""))
+        finally:
+            release.set()
+            handler.LIVE_CLOSE_IDLE_S = previous
+            if handler._LIVE_CLOSER is not None:
+                handler._LIVE_CLOSER.join(timeout=2)
+            handler._LIVE_CLOSER = None
+            handler._STATE["ready"] = True
+            handler._STATE["error"] = None
+
 
 if __name__ == "__main__":
     unittest.main()
