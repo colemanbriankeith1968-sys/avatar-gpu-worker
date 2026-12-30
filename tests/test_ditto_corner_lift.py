@@ -301,6 +301,57 @@ class CornerLiftReviewTests(unittest.TestCase):
         self.assertLess(after, before)
         self.assertLess(_max_step(JOB.lift_trace), 1.0)
 
+    def test_refined_landmarker_trims_to_468_points(self):
+        import types
+
+        import ditto_corner_lift as lift
+
+        created = {}
+
+        class _LM:
+            def __init__(self, x, y):
+                self.x = x
+                self.y = y
+
+        class _Face:
+            def __init__(self):
+                self.landmark = [_LM(i / 478.0, 0.25) for i in range(478)]
+
+        class _Result:
+            multi_face_landmarks = [_Face()]
+
+        class FakeMesh:
+            def __init__(self, **kwargs):
+                created.update(kwargs)
+
+            def process(self, _rgb):
+                return _Result()
+
+        fake_mp = types.ModuleType("mediapipe")
+        solutions = types.ModuleType("mediapipe.solutions")
+        face_mesh = types.ModuleType("mediapipe.solutions.face_mesh")
+        face_mesh.FaceMesh = FakeMesh
+        solutions.face_mesh = face_mesh
+        fake_mp.solutions = solutions
+        previous = {name: sys.modules.get(name) for name in ("mediapipe", "mediapipe.solutions", "mediapipe.solutions.face_mesh")}
+        sys.modules["mediapipe"] = fake_mp
+        sys.modules["mediapipe.solutions"] = solutions
+        sys.modules["mediapipe.solutions.face_mesh"] = face_mesh
+        lift.reset_landmarker_for_tests()
+        try:
+            rgb = np.zeros((20, 40, 3), dtype=np.uint8)
+            pts = lift.detect_landmarks(rgb)
+            self.assertTrue(created.get("refine_landmarks"))
+            self.assertEqual(pts.shape, (468, 2))
+            self.assertAlmostEqual(float(pts[467, 0]), (467 / 478.0) * 40.0)
+        finally:
+            lift.reset_landmarker_for_tests()
+            for name, module in previous.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
 
 if __name__ == "__main__":
     unittest.main()
