@@ -1244,6 +1244,8 @@ class _FrameTap:
     def __init__(self, inner):
         self.inner = inner
         self.frames: list[bytes] = []
+        self.written = 0
+        self._lock = threading.Lock()
 
     def __call__(self, img, fmt="bgr"):
         import cv2
@@ -1255,13 +1257,82 @@ class _FrameTap:
         frame = img[..., ::-1] if fmt == "bgr" else img
         ok, buf = cv2.imencode(".jpg", frame[..., ::-1], [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if ok:
-            self.frames.append(buf.tobytes())
+            with self._lock:
+                self.frames.append(buf.tobytes())
+                self.written += 1
         if self.inner is not None:
             self.inner(img, fmt)
+
+    def take_unsent(self) -> list[bytes]:
+        """Return frames not yet sent, then drop them so a long stream stays small."""
+        with self._lock:
+            pending = self.frames
+            self.frames = []
+            return pending
 
     def close(self):
         if self.inner is not None and hasattr(self.inner, "close"):
             self.inner.close()
+
+
+LIVE_CLOSE_IDLE_S = 30.0
+LIVE_BACKLOG_FRAMES = 48
+_LIVE_CLOSER: threading.Thread | None = None
+
+
+def live_piece_params(chunksize: tuple[int, int, int]) -> tuple[int, int, int]:
+    warmup = int(chunksize[0]) * 640
+    step = int(chunksize[1]) * 640
+    split_len = int(sum(chunksize) * 0.04 * 16000) + 80
+    return warmup, step, split_len
+
+
+def live_audio_pieces(audio: np.ndarray, chunksize: tuple[int, int, int]) -> list[np.ndarray]:
+    """Piece sequence for one continuous live signal, matching the one-chunk path."""
+    warmup, step, split_len = live_piece_params(chunksize)
+    wav = np.concatenate([np.zeros((warmup,), dtype=np.float32), np.asarray(audio, dtype=np.float32)], 0)
+    pieces = []
+    for i in range(0, max(len(wav), 1), step):
+        piece = wav[i:i + split_len]
+        if len(piece) < split_len:
+            piece = np.pad(piece, (0, split_len - len(piece)))
+        pieces.append(piece.astype(np.float32))
+    return pieces
+
+
+class _LiveAudioBuffer:
+    """Hold live samples until each piece's full look-ahead window is present."""
+
+    def __init__(self, chunksize: tuple[int, int, int]):
+        warmup, self.step, self.split_len = live_piece_params(chunksize)
+        self.buf = np.zeros((warmup,), dtype=np.float32)
+        self.cursor = 0
+
+    def add(self, wav: np.ndarray) -> None:
+        self.buf = np.concatenate([self.buf, np.asarray(wav, dtype=np.float32)], 0)
+
+    def ready(self, *, final: bool) -> list[np.ndarray]:
+        pieces = []
+        limit = max(len(self.buf), 1)
+        while self.cursor < limit:
+            end = self.cursor + self.split_len
+            if not final and end > len(self.buf):
+                break
+            piece = self.buf[self.cursor:end]
+            if len(piece) < self.split_len:
+                piece = np.pad(piece, (0, self.split_len - len(piece)))
+            pieces.append(piece.astype(np.float32))
+            self.cursor += self.step
+        return pieces
+
+
+def live_expected_frames(sample_count: int, sample_rate: int = 16000, fps: int = 25) -> int:
+    """Audio frame count at 25 fps. Warm-up silence is context, not extra output."""
+    if sample_count <= 0:
+        return 0
+    import math
+
+    return max(1, int(math.ceil(sample_count / float(sample_rate) * fps)))
 
 
 def _install_tap(sdk) -> _FrameTap:
@@ -1275,7 +1346,7 @@ def _install_tap(sdk) -> _FrameTap:
 
 def handle_live(inp: dict):
     """Yield frame batches. RunPod streams generator yields to /stream."""
-    global _JOB_FACE_CACHE_HIT
+    global _JOB_FACE_CACHE_HIT, _LIVE_CLOSER
     backend = _resolve_backend(inp)
     load_backend(backend)
     if backend == "musetalk":
@@ -1293,6 +1364,9 @@ def handle_live(inp: dict):
             yield {"error": "live mode requires audio_chunks or audio_b64/audio_url"}
             return
 
+        if _LIVE_CLOSER is not None and _LIVE_CLOSER.is_alive():
+            yield {"error": "previous live job is still closing; worker refresh required", "refresh_worker": True}
+            return
         sdk = _STATE["sdk"]
         out = work / "live.mp4"
         default_mask = apply_putback_mask(sdk, inp, _STATE.get("putback_mask_default"))
@@ -1325,13 +1399,54 @@ def handle_live(inp: dict):
         mouth_info = None
         import math
 
+        def _live_frame_message(jpeg: bytes) -> dict:
+            nonlocal seq, emitted, first_frame_ms
+            seq += 1
+            emitted += 1
+            if first_frame_ms is None:
+                first_frame_ms = int((time.perf_counter() - t_live) * 1000)
+            return {
+                "mode": "live",
+                "face_id": face_id,
+                "seq": seq,
+                "jpeg_b64": base64.b64encode(jpeg).decode("ascii"),
+                "first_frame_ms": first_frame_ms,
+                "setup_ms": setup_ms,
+                "cached_face": face_id in _FACE_CACHE,
+                "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
+                "ditto_likeness_mode": likeness_mode(inp),
+                "neutralize_source_lips": bool(neutralize_lips),
+            }
+
+        def _drain_ready(cap: int | None = None):
+            for jpeg in tap.take_unsent():
+                if cap is not None and emitted >= cap:
+                    continue
+                yield _live_frame_message(jpeg)
+
+        def _await_backlog():
+            idle_start = time.perf_counter()
+            seen = tap.written
+            while tap.written - emitted >= LIVE_BACKLOG_FRAMES:
+                yield from _drain_ready()
+                if tap.written != seen:
+                    seen = tap.written
+                    idle_start = time.perf_counter()
+                elif time.perf_counter() - idle_start > LIVE_CLOSE_IDLE_S:
+                    break
+                else:
+                    time.sleep(0.005)
+
+        audio_buf = _LiveAudioBuffer(chunksize)
         for idx, chunk_b64 in enumerate(chunks):
             raw = base64.b64decode(chunk_b64.split(",", 1)[-1])
             cpath = work / f"chunk_{idx}.wav"
             cpath.write_bytes(raw)
             wav, _ = _load_audio_16k(cpath)
             live_wav = np.concatenate([live_wav, wav], 0)
+            audio_buf.add(wav)
             live_frames = max(1, int(math.ceil(len(live_wav) / 16000 * 25)))
+            # Weights must cover the audio already received before its frames are generated.
             if idx == 0 or mouth_info is None:
                 mouth_info = _configure_mouth_controls(sdk, inp, live_wav, live_frames)
                 MOUTH_JOB.smooth_mode = "live"
@@ -1346,53 +1461,65 @@ def handle_live(inp: dict):
                     min_pause_ms=float(MOUTH_JOB.settings["ditto_pause_min_ms"]),
                 )
                 MOUTH_JOB.update_weights(weights)
-            if idx == 0:
-                wav = np.concatenate([np.zeros((chunksize[0] * 640,), dtype=np.float32), wav], 0)
-            split_len = int(sum(chunksize) * 0.04 * 16000) + 80
-            for i in range(0, max(len(wav), 1), chunksize[1] * 640):
-                piece = wav[i:i + split_len]
-                if len(piece) < split_len:
-                    piece = np.pad(piece, (0, split_len - len(piece)))
-                before = len(tap.frames)
-                sdk.run_chunk(piece.astype(np.float32), chunksize)
-                # Writer is asynchronous inside Ditto; give it a brief moment.
-                deadline = time.perf_counter() + 2.0
-                while len(tap.frames) == before and time.perf_counter() < deadline:
-                    time.sleep(0.01)
-                new = tap.frames[before:]
-                if new and first_frame_ms is None:
-                    first_frame_ms = int((time.perf_counter() - t_live) * 1000)
-                for jpeg in new:
-                    seq += 1
-                    emitted += 1
-                    yield {
-                        "mode": "live",
-                        "face_id": face_id,
-                        "seq": seq,
-                        "jpeg_b64": base64.b64encode(jpeg).decode("ascii"),
-                        "first_frame_ms": first_frame_ms,
-                        "setup_ms": setup_ms,
-                        "cached_face": face_id in _FACE_CACHE,
-                        "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
-                        "ditto_likeness_mode": likeness_mode(inp),
-                        "neutralize_source_lips": bool(neutralize_lips),
-                    }
-        try:
-            sdk.close()
-        except Exception:
-            pass
-        finally:
-            mouth_raise_stats = MOUTH_JOB.raise_stats()
-            mouth_smooth_stats = lip_smooth_stats()
-            corner_stats = CORNER_JOB.stats()
+            final = idx == len(chunks) - 1
+            for piece in audio_buf.ready(final=final):
+                yield from _await_backlog()
+                sdk.run_chunk(piece, chunksize)
+                yield from _drain_ready()
+        expected = live_expected_frames(len(live_wav))
+        close_error = None
+        close_done = threading.Event()
+
+        def _close_sdk():
+            nonlocal close_error
+            try:
+                sdk.close()
+            except Exception as exc:
+                close_error = f"{type(exc).__name__}: {exc}"
+            finally:
+                close_done.set()
+
+        closer = threading.Thread(target=_close_sdk, name="live-sdk-close")
+        _LIVE_CLOSER = closer
+        closer.start()
+        last_progress = time.perf_counter()
+        seen_written = tap.written
+        stalled = False
+        while True:
+            yield from _drain_ready(expected)
+            if tap.written != seen_written:
+                seen_written = tap.written
+                last_progress = time.perf_counter()
+            if close_done.is_set():
+                yield from _drain_ready(expected)
+                break
+            if time.perf_counter() - last_progress > LIVE_CLOSE_IDLE_S:
+                close_error = close_error or "sdk.close stalled"
+                stalled = True
+                break
+            time.sleep(0.005)
+        if not stalled:
+            closer.join(timeout=0.1)
+            _LIVE_CLOSER = None
+            yield from _drain_ready(expected)
+        mouth_raise_stats = MOUTH_JOB.raise_stats()
+        mouth_smooth_stats = lip_smooth_stats()
+        corner_stats = CORNER_JOB.stats()
+        if not stalled:
             CORNER_JOB.reset()
             _reset_neutral_lip_job_state()
             _reset_mouth_job_state()
+        else:
+            _STATE["ready"] = False
+            _STATE["error"] = close_error
         done = {
             "mode": "live",
             "face_id": face_id,
             "done": True,
             "frames": emitted,
+            "frames_sent": emitted,
+            "frames_written": int(tap.written),
+            "frames_expected": expected,
             "first_frame_ms": first_frame_ms,
             "setup_ms": setup_ms,
             "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
@@ -1404,6 +1531,10 @@ def handle_live(inp: dict):
                 "neutralize_source_lips": bool(neutralize_lips),
             },
         }
+        if close_error:
+            done["error"] = close_error
+        if stalled:
+            done["refresh_worker"] = True
         if mouth_info:
             mouth_info = {**mouth_info, **mouth_raise_stats, **mouth_smooth_stats}
             done["ditto_mouth"] = mouth_info
@@ -1458,9 +1589,15 @@ def handler(job):
             }
             return
         if mode == "live":
+            if _LIVE_CLOSER is not None and _LIVE_CLOSER.is_alive():
+                yield {"error": "previous live job is still closing; worker refresh required", "refresh_worker": True}
+                return
             yield from handle_live(inp)
             return
         if mode == "batch":
+            if _LIVE_CLOSER is not None and _LIVE_CLOSER.is_alive():
+                yield {"error": "previous live job is still closing; worker refresh required", "refresh_worker": True}
+                return
             yield handle_batch(inp)
             return
         yield {"error": f"unknown mode {mode!r}; use batch, live, or health"}
