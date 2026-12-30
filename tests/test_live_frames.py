@@ -236,6 +236,92 @@ class LiveFrameDrainTests(unittest.TestCase):
             handler._STATE["ready"] = True
             handler._STATE["error"] = None
 
+    def _collect_frames(self, messages):
+        frames = []
+        for msg in messages:
+            if msg.get("jpeg_b64"):
+                frames.append(msg["jpeg_b64"])
+            for item in msg.get("jpeg_frames") or []:
+                frames.append(item["jpeg_b64"])
+        return frames
+
+    def test_default_still_sends_one_frame_per_message(self):
+        sdk = _FakeWriterSDK(frames_per_chunk=2)
+        frames, done = self._run(sdk, chunks=1, samples=3200)
+        self.assertTrue(all(m.get("jpeg_b64") for m in frames))
+        self.assertEqual(done["telemetry"]["delivery"]["frame_group"], 1)
+        self.assertEqual(done["telemetry"]["delivery"]["messages"], len(frames))
+
+    def test_grouped_delivery_sends_every_frame_once(self):
+        sdk = _FakeWriterSDK(delay_s=0.01, frames_per_chunk=2)
+        handler._STATE["sdk"] = sdk
+        handler._load_audio_16k = lambda _path: (np.zeros(6400, dtype=np.float32), 16000)
+        messages = list(handler.handle_live({
+            "face_id": "live-test",
+            "audio_chunks": [_wav_b64(), _wav_b64()],
+            "ditto_live_frame_group": 4,
+            "ditto_live_group_hold_ms": 40,
+        }))
+        frames = self._collect_frames(messages)
+        done = messages[-1]
+        seqs = []
+        for msg in messages:
+            if msg.get("jpeg_b64"):
+                seqs.append(msg["seq"])
+            for item in msg.get("jpeg_frames") or []:
+                seqs.append(item["seq"])
+        self.assertEqual(seqs, list(range(1, len(frames) + 1)))
+        self.assertEqual(len(frames), done["frames_sent"])
+        self.assertEqual(len(set(frames)), len(frames))
+        grouped = [m for m in messages if m.get("jpeg_frames")]
+        self.assertTrue(grouped)
+        self.assertLess(done["telemetry"]["delivery"]["messages"], done["frames_sent"])
+        self.assertIn("pipeline_ms", done["telemetry"])
+
+    def test_grouped_delivery_is_faster_with_per_message_delay(self):
+        def consume(group):
+            sdk = _FakeWriterSDK(frames_per_chunk=2)
+            handler._STATE["sdk"] = sdk
+            handler._load_audio_16k = lambda _path: (np.zeros(8000, dtype=np.float32), 16000)
+            t0 = time.perf_counter()
+            messages = []
+            for msg in handler.handle_live({
+                "face_id": "live-test",
+                "audio_chunks": [_wav_b64()],
+                "ditto_live_frame_group": group,
+                "ditto_live_group_hold_ms": 20,
+            }):
+                messages.append(msg)
+                if msg.get("jpeg_b64") or msg.get("jpeg_frames"):
+                    time.sleep(0.02)
+            return messages, time.perf_counter() - t0
+
+        plain, plain_s = consume(1)
+        grouped, grouped_s = consume(8)
+        plain_frames = self._collect_frames(plain)
+        grouped_frames = self._collect_frames(grouped)
+        self.assertEqual(len(plain_frames), len(grouped_frames))
+        self.assertEqual(len(set(grouped_frames)), len(grouped_frames))
+        plain_msgs = sum(1 for m in plain if m.get("jpeg_b64") or m.get("jpeg_frames"))
+        grouped_msgs = sum(1 for m in grouped if m.get("jpeg_b64") or m.get("jpeg_frames"))
+        self.assertLess(grouped_msgs, plain_msgs)
+        self.assertLess(grouped_s, plain_s)
+
+    def test_grouped_close_error_still_flushes_frames(self):
+        sdk = _FakeWriterSDK(frames_per_chunk=2, close_error=True)
+        handler._STATE["sdk"] = sdk
+        handler._load_audio_16k = lambda _path: (np.zeros(6400, dtype=np.float32), 16000)
+        messages = list(handler.handle_live({
+            "face_id": "live-test",
+            "audio_chunks": [_wav_b64()],
+            "ditto_live_frame_group": 4,
+        }))
+        frames = self._collect_frames(messages)
+        done = messages[-1]
+        self.assertIn("close failed", done.get("error", ""))
+        self.assertEqual(len(frames), done["frames_sent"])
+        self.assertEqual(done["frames_sent"], min(done["frames_written"], done["frames_expected"]))
+
 
 if __name__ == "__main__":
     unittest.main()

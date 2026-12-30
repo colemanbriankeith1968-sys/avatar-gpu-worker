@@ -329,6 +329,22 @@ class JobInput:
         from ditto_corner_lift import parse_corner_lift
 
         parse_corner_lift(raw)
+        group_raw = raw.get("ditto_live_frame_group")
+        if group_raw is not None and group_raw != "":
+            try:
+                group = int(group_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"ditto_live_frame_group must be an integer; got {group_raw!r}") from exc
+            if group < 1 or group > 16:
+                raise ValueError(f"ditto_live_frame_group must be in 1..16; got {group}")
+        hold_raw = raw.get("ditto_live_group_hold_ms")
+        if hold_raw is not None and hold_raw != "":
+            try:
+                hold_ms = float(hold_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"ditto_live_group_hold_ms must be a finite number; got {hold_raw!r}") from exc
+            if hold_ms < 1.0 or hold_ms > 500.0:
+                raise ValueError(f"ditto_live_group_hold_ms must be in 1..500; got {hold_ms}")
         if require_source and mode in ("batch", "live") and not job.has_source_media():
             raise ValueError(
                 "Provide at least one of source_image_base64 or source_video_base64 "

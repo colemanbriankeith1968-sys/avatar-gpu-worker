@@ -88,7 +88,7 @@ Invalid ranges raise `ValueError`. Effective mouth settings are echoed as `ditto
 }
 ```
 
-Live yields JPEG frames. RunPod streams generator yields from `/stream`. Face PNG paths are cached per `face_id` on the worker. Ditto `avatar_registrar` / `source_info` is also cached in memory by image SHA-256 (up to 16 entries) so warm requests skip face detection and appearance encoding.
+Live yields JPEG frames. RunPod streams generator yields from `/stream`. By default each message is one frame with `seq` and `jpeg_b64`, same as before. Set `ditto_live_frame_group` to an integer `2..16` to send several frames in one `/stream` message. The first frame is still sent immediately. Later frames are flushed when the group is full, when `ditto_live_group_hold_ms` elapses (default `80`, range `1..500`), or at the end of the job. A grouped message has `seq_start`, `seq`, and `jpeg_frames`, where each item is `{ "seq", "jpeg_b64" }`. The done message still uses `frames` as the sent-frame count. The final done message includes `telemetry.pipeline_ms` and `telemetry.delivery` (`messages`, `delivery_ms`, `first_frame_ms`, `frame_group`, `group_hold_ms`). Face PNG paths are cached per `face_id` on the worker. Ditto `avatar_registrar` / `source_info` is also cached in memory by image SHA-256 (up to 16 entries) so warm requests skip face detection and appearance encoding.
 
 ## Weights
 
@@ -155,7 +155,7 @@ Open `client/canvas_idle_loop.html`, choose the Navy Suit idle loop, and optiona
 
 ```bash
 python3 -m py_compile src/handler.py src/models.py src/ditto_likeness.py src/ditto_smile.py src/ditto_mouth.py src/ditto_corner_lift.py src/musetalk_engine.py bench/run_benchmark.py
-python3 -m unittest tests.test_ditto_likeness tests.test_ditto_mouth tests.test_ditto_corner_lift tests.test_musetalk_backend
+python3 -m unittest tests.test_ditto_likeness tests.test_ditto_mouth tests.test_ditto_corner_lift tests.test_live_frames tests.test_musetalk_backend
 node --check client/canvas_idle_loop.js
 bash -n scripts/fetch_models.sh
 ```
