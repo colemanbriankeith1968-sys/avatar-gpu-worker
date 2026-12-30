@@ -59,6 +59,8 @@ from ditto_mouth import (
     parse_mouth_settings,
     pause_close_weights,
 )
+from ditto_corner_lift import JOB as CORNER_JOB
+from ditto_corner_lift import parse_corner_lift
 from ditto_smile import build_smile_ctrl_info
 from ditto_likeness import (
     apply_putback_mask,
@@ -403,6 +405,14 @@ class FastFFmpegWriter:
     def __call__(self, img, fmt="bgr"):
         if self._closed:
             return
+        if CORNER_JOB.enabled and CORNER_JOB.mode == "batch":
+            self._corner_fmt = fmt
+            for ready in CORNER_JOB.push(np.asarray(img)):
+                self._write_one(ready, fmt)
+            return
+        self._write_one(img, fmt)
+
+    def _write_one(self, img, fmt="bgr"):
         if self.encoder == "jpeg_only":
             import cv2
 
@@ -460,6 +470,9 @@ class FastFFmpegWriter:
     def close(self):
         if self._closed:
             return
+        if CORNER_JOB.enabled and CORNER_JOB.mode == "batch":
+            for ready in CORNER_JOB.flush():
+                self._write_one(ready, getattr(self, "_corner_fmt", "rgb"))
         self._closed = True
         if self.encoder == "jpeg_only":
             return
@@ -1041,6 +1054,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         tmp_path = getattr(sdk, "tmp_output_path", str(out) + ".tmp.mp4")
         sdk.writer = FastFFmpegWriter(tmp_path, fps=25, encoder=encoder)
     _wrap_writer(sdk)
+    CORNER_JOB.configure(parse_corner_lift(inp), mode="batch", fps=25)
 
     t_audio = time.perf_counter()
     wav, _sr = _load_audio_16k(audio)
@@ -1083,6 +1097,8 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
     finally:
         mouth_raise_stats = MOUTH_JOB.raise_stats()
         mouth_smooth_stats = lip_smooth_stats()
+        corner_stats = CORNER_JOB.stats()
+        CORNER_JOB.reset()
         _reset_neutral_lip_job_state()
         _reset_mouth_job_state()
     close_ms = int((time.perf_counter() - t_close) * 1000)
@@ -1120,6 +1136,7 @@ def run_ditto_batch(face: Path, audio: Path, out: Path, inp: dict | None = None)
         "neutralize_source_lips": bool(neutralize_lips),
         **({"ditto_smile": smile_info} if smile_info else {}),
         **({"ditto_mouth": {**mouth_info, **mouth_raise_stats, **mouth_smooth_stats}} if mouth_info else {}),
+        **({"ditto_corner_lift": corner_stats} if corner_stats.get("ditto_corner_lift") else {}),
     }
 
 
@@ -1231,6 +1248,10 @@ class _FrameTap:
     def __call__(self, img, fmt="bgr"):
         import cv2
 
+        if CORNER_JOB.enabled and CORNER_JOB.mode == "live":
+            corrected = CORNER_JOB.push(np.asarray(img))
+            if corrected:
+                img = corrected[0]
         frame = img[..., ::-1] if fmt == "bgr" else img
         ok, buf = cv2.imencode(".jpg", frame[..., ::-1], [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         if ok:
@@ -1293,6 +1314,7 @@ def handle_live(inp: dict):
         _FACE_CACHE.setdefault(face_id, {"path": str(face)})
         _FACE_CACHE[face_id]["setup_ms"] = setup_ms
         tap = _install_tap(sdk)
+        CORNER_JOB.configure(parse_corner_lift(inp), mode="live", fps=25)
 
         chunksize = _chunksize(inp)
         seq = 0
@@ -1362,6 +1384,8 @@ def handle_live(inp: dict):
         finally:
             mouth_raise_stats = MOUTH_JOB.raise_stats()
             mouth_smooth_stats = lip_smooth_stats()
+            corner_stats = CORNER_JOB.stats()
+            CORNER_JOB.reset()
             _reset_neutral_lip_job_state()
             _reset_mouth_job_state()
         done = {
@@ -1384,6 +1408,9 @@ def handle_live(inp: dict):
             mouth_info = {**mouth_info, **mouth_raise_stats, **mouth_smooth_stats}
             done["ditto_mouth"] = mouth_info
             done["telemetry"]["ditto_mouth"] = mouth_info
+        if corner_stats.get("ditto_corner_lift"):
+            done["ditto_corner_lift"] = corner_stats
+            done["telemetry"]["ditto_corner_lift"] = corner_stats
         yield done
 
 
