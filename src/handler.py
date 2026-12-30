@@ -1277,6 +1277,10 @@ class _FrameTap:
 
 LIVE_CLOSE_IDLE_S = 30.0
 LIVE_BACKLOG_FRAMES = 48
+LIVE_FRAME_GROUP_MAX = 16
+LIVE_GROUP_HOLD_MS_DEFAULT = 80.0
+# Stay well under RunPod /stream payload limits. A 480x640 JPEG is about 60 KB as base64.
+LIVE_GROUP_MAX_B64_CHARS = 4_000_000
 _LIVE_CLOSER: threading.Thread | None = None
 
 
@@ -1324,6 +1328,32 @@ class _LiveAudioBuffer:
             pieces.append(piece.astype(np.float32))
             self.cursor += self.step
         return pieces
+
+
+def parse_live_frame_group(inp: dict | None) -> tuple[int, float]:
+    """Return (group size, hold ms). Group size 1 keeps one JPEG per message."""
+    inp = inp or {}
+    raw = inp.get("ditto_live_frame_group")
+    if raw is None or raw == "":
+        group = 1
+    else:
+        try:
+            group = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"ditto_live_frame_group must be an integer; got {raw!r}") from exc
+        if group < 1 or group > LIVE_FRAME_GROUP_MAX:
+            raise ValueError(f"ditto_live_frame_group must be in 1..{LIVE_FRAME_GROUP_MAX}; got {group}")
+    hold_raw = inp.get("ditto_live_group_hold_ms")
+    if hold_raw is None or hold_raw == "":
+        hold_ms = LIVE_GROUP_HOLD_MS_DEFAULT
+    else:
+        try:
+            hold_ms = float(hold_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"ditto_live_group_hold_ms must be a finite number; got {hold_raw!r}") from exc
+        if hold_ms < 1.0 or hold_ms > 500.0:
+            raise ValueError(f"ditto_live_group_hold_ms must be in 1..500; got {hold_ms}")
+    return group, hold_ms
 
 
 def live_expected_frames(sample_count: int, sample_rate: int = 16000, fps: int = 25) -> int:
@@ -1418,11 +1448,89 @@ def handle_live(inp: dict):
                 "neutralize_source_lips": bool(neutralize_lips),
             }
 
+        frame_group, group_hold_ms = parse_live_frame_group(inp)
+        held: list[dict] = []
+        held_started = None
+        held_chars = 0
+        delivery_messages = 0
+        delivery_ms = 0.0
+
+        def _frame_record(jpeg: bytes) -> dict:
+            nonlocal seq, first_frame_ms
+            seq += 1
+            if first_frame_ms is None:
+                first_frame_ms = int((time.perf_counter() - t_live) * 1000)
+            return {
+                "seq": seq,
+                "jpeg_b64": base64.b64encode(jpeg).decode("ascii"),
+            }
+
+        def _group_message(records: list[dict]) -> dict:
+            if frame_group <= 1:
+                item = records[0]
+                return {
+                    "mode": "live",
+                    "face_id": face_id,
+                    "seq": item["seq"],
+                    "jpeg_b64": item["jpeg_b64"],
+                    "first_frame_ms": first_frame_ms,
+                    "setup_ms": setup_ms,
+                    "cached_face": face_id in _FACE_CACHE,
+                    "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
+                    "ditto_likeness_mode": likeness_mode(inp),
+                    "neutralize_source_lips": bool(neutralize_lips),
+                }
+            return {
+                "mode": "live",
+                "face_id": face_id,
+                "seq": records[-1]["seq"],
+                "seq_start": records[0]["seq"],
+                "jpeg_frames": records,
+                "first_frame_ms": first_frame_ms,
+                "setup_ms": setup_ms,
+                "cached_face": face_id in _FACE_CACHE,
+                "face_cache_hit": bool(_JOB_FACE_CACHE_HIT),
+                "ditto_likeness_mode": likeness_mode(inp),
+                "neutralize_source_lips": bool(neutralize_lips),
+            }
+
+        def _flush_held(force: bool = False):
+            nonlocal held, held_started, held_chars, emitted, delivery_messages, delivery_ms
+            if not held:
+                return
+            age_ms = 0.0 if held_started is None else (time.perf_counter() - held_started) * 1000.0
+            full = len(held) >= frame_group or held_chars >= LIVE_GROUP_MAX_B64_CHARS
+            if not force and not full and age_ms < group_hold_ms:
+                return
+            msg = _group_message(held)
+            emitted += len(held)
+            held = []
+            held_started = None
+            held_chars = 0
+            t0 = time.perf_counter()
+            yield msg
+            delivery_ms += (time.perf_counter() - t0) * 1000.0
+            delivery_messages += 1
+
         def _drain_ready(cap: int | None = None):
+            nonlocal held, held_started, held_chars
             for jpeg in tap.take_unsent():
-                if cap is not None and emitted >= cap:
+                if cap is not None and emitted + len(held) >= cap:
                     continue
-                yield _live_frame_message(jpeg)
+                record = _frame_record(jpeg)
+                # Send the first frame immediately so grouping does not delay it.
+                if frame_group <= 1 or (seq == 1 and not held):
+                    held = [record]
+                    held_started = time.perf_counter()
+                    held_chars = len(record["jpeg_b64"])
+                    yield from _flush_held(force=True)
+                    continue
+                if not held:
+                    held_started = time.perf_counter()
+                held.append(record)
+                held_chars += len(record["jpeg_b64"])
+                yield from _flush_held()
+            yield from _flush_held()
 
         def _await_backlog():
             idle_start = time.perf_counter()
@@ -1502,6 +1610,7 @@ def handle_live(inp: dict):
             closer.join(timeout=0.1)
             _LIVE_CLOSER = None
             yield from _drain_ready(expected)
+        yield from _flush_held(force=True)
         mouth_raise_stats = MOUTH_JOB.raise_stats()
         mouth_smooth_stats = lip_smooth_stats()
         corner_stats = CORNER_JOB.stats()
@@ -1529,6 +1638,14 @@ def handle_live(inp: dict):
                 **telemetry(int((time.perf_counter() - t_live) * 1000), 0.0),
                 "ditto_likeness_mode": likeness_mode(inp),
                 "neutralize_source_lips": bool(neutralize_lips),
+                "pipeline_ms": _pipeline_ms_snapshot(),
+                "delivery": {
+                    "messages": delivery_messages,
+                    "delivery_ms": int(round(delivery_ms)),
+                    "first_frame_ms": first_frame_ms,
+                    "frame_group": frame_group,
+                    "group_hold_ms": group_hold_ms,
+                },
             },
         }
         if close_error:
